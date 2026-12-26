@@ -313,9 +313,12 @@ pub async fn start_from_config(
         }
     }
 
-    let tun_config = tun_config.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "No TUN config found")
-    })?;
+    if tun_config.is_none() && server_configs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "No TUN or server config found",
+        ));
+    }
 
     let prepared_ntp = crate::ntp::Prepared::new(ntp, None);
     let mut ntp = tokio::select! {
@@ -360,17 +363,29 @@ pub async fn start_from_config(
     }
 
     certificates.start(&dns_registry).await;
-    // Run TUN server (blocks until shutdown). close_fd_on_drop = false because mobile owns the FD
-    #[cfg(unix)]
-    let result = {
-        let resolver = dns_registry.get_for_server(tun_config.dns.as_ref());
-        run_tun_from_config(tun_config, shutdown_rx, false, resolver).await
+    // Run TUN server when present, or keep server listeners alive until shutdown.
+    // close_fd_on_drop = false because mobile owns the FD.
+    let result = match tun_config {
+        Some(tc) => {
+            #[cfg(unix)]
+            {
+                let resolver = dns_registry.get_for_server(tc.dns.as_ref());
+                run_tun_from_config(tc, shutdown_rx, false, resolver).await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tc;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "TUN is not supported on this platform",
+                ))
+            }
+        }
+        None => {
+            let _ = shutdown_rx.await;
+            Ok(())
+        }
     };
-    #[cfg(not(unix))]
-    let result = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "TUN is not supported on this platform",
-    ));
 
     // Cleanup any servers when TUN stops
     ntp.stop().await;
@@ -592,5 +607,34 @@ mod tests {
             crate::tun::protect_socket(-1).unwrap_err().kind(),
             std::io::ErrorKind::NotConnected,
         );
+    }
+
+    #[tokio::test]
+    async fn server_only_ffi_config_starts_socks_and_shuts_down_cleanly() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let yaml = format!(
+            "- address: \"{addr}\"\n  protocol:\n    type: socks\n  rules:\n    - masks: \"0.0.0.0/0\"\n      action: allow\n"
+        );
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move { start_from_config(&yaml, rx).await });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "SOCKS server did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shutdown timed out")
+            .unwrap();
+        assert!(res.is_ok(), "server-only FFI returned error: {res:?}");
     }
 }
