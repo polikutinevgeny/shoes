@@ -207,8 +207,11 @@ fn validate_carrier_mtu(device: &WireguardDeviceConfig) -> io::Result<()> {
     let Some(chain) = &device.peer_client_chain else {
         return Ok(());
     };
-    let s4 = device.amneziawg.as_ref().map_or(0, |awg| awg.s4);
-    validate_carrier_chain_mtu(chain, device.mtu, s4)
+    let awg_overhead = device.amneziawg.as_ref().map_or(0u16, |awg| {
+        awg.s4
+            .saturating_add(awg.content_padding_addition.map_or(0, |r| r.max))
+    });
+    validate_carrier_chain_mtu(chain, device.mtu, awg_overhead)
 }
 
 fn validate_carrier_chain_mtu(

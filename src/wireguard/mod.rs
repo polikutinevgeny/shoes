@@ -207,6 +207,13 @@ impl PreparedPeer {
             .map(|key| PresharedKey::copy_from(&key.0));
         peer.keepalive =
             (peer_config.persistent_keepalive != 0).then_some(peer_config.persistent_keepalive);
+        if let Some(timer_params) = config
+            .amneziawg
+            .as_ref()
+            .and_then(|awg| awg.to_timer_params())
+        {
+            peer = peer.dangerously_with_timer_params(timer_params);
+        }
         let endpoints = if let Some(endpoint) = &peer_config.endpoint {
             let address = NetLocation::from_str(endpoint, None)?;
             let endpoints: Vec<_> = resolve_endpoint(resolver, &address)
@@ -715,7 +722,12 @@ impl PreparedEndpoint {
                 io::IpSource::new(stack.output.take().unwrap(), tx_gate, config.mtu),
             );
         if let Some(awg) = &awg {
-            device_builder = device_builder.with_wg_headers(awg.headers());
+            device_builder = device_builder
+                .with_wg_headers(awg.headers())
+                .with_disable_cookies(awg.disable_cookies());
+            if let Some(padding) = awg.transport_padding_config() {
+                device_builder = device_builder.with_transport_padding(padding);
+            }
         }
         let mut device = device_builder.build().await.map_err(|error| {
             stdio::Error::other(format!("WireGuard device startup failed: {error}"))

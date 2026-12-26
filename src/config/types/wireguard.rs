@@ -16,15 +16,20 @@ use crate::option_util::NoneOrSome;
 /// Maximum AmneziaWG junk packet count (`Jc`).
 pub const AMNEZIAWG_MAX_JC: u16 = 128;
 /// Maximum AmneziaWG junk or CPS packet payload size in bytes (`Jmax`, `I1..I5`).
-pub const AMNEZIAWG_MAX_JUNK_LEN: u16 = 1280;
+pub const AMNEZIAWG_MAX_JUNK_LEN: u16 = 1400;
 /// Maximum AmneziaWG handshake initiation prefix padding (`S1`, `1132 + 148 = 1280`).
 pub const AMNEZIAWG_MAX_S1: u16 = 1132;
 /// Maximum AmneziaWG handshake response prefix padding (`S2`, `1188 + 92 = 1280`).
 pub const AMNEZIAWG_MAX_S2: u16 = 1188;
 /// Maximum AmneziaWG cookie reply prefix padding (`S3`, `1216 + 64 = 1280`).
 pub const AMNEZIAWG_MAX_S3: u16 = 1216;
-/// Maximum AmneziaWG transport data prefix padding (`S4`).
-pub const AMNEZIAWG_MAX_S4: u16 = 32;
+/// Maximum AmneziaWG transport data prefix padding (`S4`, up to `1024` in AmneziaWG 3.1).
+pub const AMNEZIAWG_MAX_S4: u16 = 1024;
+/// Minimum prefix padding (`S1`..`S4`) required when AmneziaWG 3.1 `header_protection_key` is set
+/// (IETF ChaCha20 12-byte nonce taken from bytes `0..12` of the random prefix).
+pub const AMNEZIAWG_HEADER_CIPHER_NONCE_SIZE: u16 = 12;
+/// Maximum AmneziaWG 3.1 `content_padding_addition` upper bound in bytes.
+pub const AMNEZIAWG_MAX_CONTENT_PADDING: u16 = 1024;
 
 /// Inclusive 32-bit little-endian wire message-type header range (`H1`..`H4`).
 ///
@@ -251,7 +256,92 @@ fn default_h4() -> AmneziaHeaderRange {
     AmneziaHeaderRange::single(4)
 }
 
-/// AmneziaWG 1.5 / 2.0 packet obfuscation parameters for WireGuard clients and servers.
+/// Inclusive 16-bit unsigned integer range for AmneziaWG 3.1 padding and timer parameters.
+///
+/// Deserializes from a single integer (`64`) or a `"min-max"` string (`"0-64"`, `"100-120"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmneziaU16Range {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl AmneziaU16Range {
+    pub const fn single(value: u16) -> Self {
+        Self {
+            min: value,
+            max: value,
+        }
+    }
+
+    pub const fn new(min: u16, max: u16) -> Option<Self> {
+        if min <= max {
+            Some(Self { min, max })
+        } else {
+            None
+        }
+    }
+}
+
+impl Serialize for AmneziaU16Range {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.min == self.max {
+            serializer.serialize_u16(self.min)
+        } else {
+            serializer.serialize_str(&format!("{}-{}", self.min, self.max))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AmneziaU16Range {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = AmneziaU16Range;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a u16 value or a \"min-max\" range string")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let value = u16::try_from(v)
+                    .map_err(|_| E::custom("AmneziaWG range value exceeds u16::MAX"))?;
+                Ok(AmneziaU16Range::single(value))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let value = u16::try_from(v)
+                    .map_err(|_| E::custom("AmneziaWG range value must be within 0..=u16::MAX"))?;
+                Ok(AmneziaU16Range::single(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                let s = s.trim();
+                if let Some((left, right)) = s.split_once('-') {
+                    let min: u16 = left
+                        .trim()
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG range start"))?;
+                    let max: u16 = right
+                        .trim()
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG range end"))?;
+                    AmneziaU16Range::new(min, max)
+                        .ok_or_else(|| E::custom("AmneziaWG range start must not exceed end"))
+                } else {
+                    let value: u16 = s
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG range value"))?;
+                    Ok(AmneziaU16Range::single(value))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// AmneziaWG 1.5 / 2.0 / 3.1 packet obfuscation parameters for WireGuard clients and servers.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmneziaWgConfig {
@@ -261,19 +351,19 @@ pub struct AmneziaWgConfig {
     /// Minimum size in bytes of each junk datagram (`1..=jmax` when `jc > 0`).
     #[serde(default)]
     pub jmin: u16,
-    /// Maximum size in bytes of each junk datagram (`<= 1280`).
+    /// Maximum size in bytes of each junk datagram (`<= 1400`).
     #[serde(default)]
     pub jmax: u16,
-    /// Random prefix padding prepended to handshake initiation packets (`0..=1132`).
+    /// Random prefix padding prepended to handshake initiation packets (`0..=1132`, `>= 12` with `header_protection_key`).
     #[serde(default)]
     pub s1: u16,
-    /// Random prefix padding prepended to handshake response packets (`0..=1188`).
+    /// Random prefix padding prepended to handshake response packets (`0..=1188`, `>= 12` with `header_protection_key`).
     #[serde(default)]
     pub s2: u16,
-    /// Random prefix padding prepended to cookie reply packets (`0..=1216`).
+    /// Random prefix padding prepended to cookie reply packets (`0..=1216`, `>= 12` with `header_protection_key`).
     #[serde(default)]
     pub s3: u16,
-    /// Random prefix padding prepended to transport data packets (`0..=32`).
+    /// Random prefix padding prepended to transport data packets (`0..=1024`, `>= 12` with `header_protection_key`).
     #[serde(default)]
     pub s4: u16,
     /// Handshake initiation 32-bit wire header value or `"min-max"` range (default `1`).
@@ -303,6 +393,36 @@ pub struct AmneziaWgConfig {
     /// Optional CPS signature packet 5 sent before handshake initiation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i5: Option<String>,
+    /// Optional AmneziaWG 3.1 32-byte ChaCha20 header-protection key (base64, non-zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_protection_key: Option<WireguardKey>,
+    /// Optional AmneziaWG 3.1 inner transport zero-padding range (`0..=1024` or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_padding_addition: Option<AmneziaU16Range>,
+    /// AmneziaWG 3.1 random trailers appended after handshake/cookie messages (and transport fallback).
+    #[serde(default, skip_serializing_if = "super::common::is_false")]
+    pub random_trailers: bool,
+    /// AmneziaWG 3.1 disable under-load cookie replies (`MAC2`) while retaining `MAC1` checks.
+    #[serde(default, skip_serializing_if = "super::common::is_false")]
+    pub disable_cookies: bool,
+    /// Optional AmneziaWG 3.1 `rekey_after_time` seconds (single integer or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey_after_time: Option<AmneziaU16Range>,
+    /// Optional AmneziaWG 3.1 `rekey_timeout` seconds (single integer or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey_timeout: Option<AmneziaU16Range>,
+    /// Optional AmneziaWG 3.1 `reject_after_time` seconds (single integer or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_after_time: Option<AmneziaU16Range>,
+    /// Optional AmneziaWG 3.1 `keepalive_timeout` seconds (single integer or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_timeout: Option<AmneziaU16Range>,
+    /// Optional AmneziaWG 3.1 `max_handshake_attempts` count (single integer or `"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handshake_attempts: Option<AmneziaU16Range>,
+    /// Optional AmneziaWG 3.1 randomized `persistent_keepalive_interval` seconds (`"lo-hi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_keepalive_interval: Option<AmneziaU16Range>,
 }
 
 impl Default for AmneziaWgConfig {
@@ -324,6 +444,16 @@ impl Default for AmneziaWgConfig {
             i3: None,
             i4: None,
             i5: None,
+            header_protection_key: None,
+            content_padding_addition: None,
+            random_trailers: false,
+            disable_cookies: false,
+            rekey_after_time: None,
+            rekey_timeout: None,
+            reject_after_time: None,
+            keepalive_timeout: None,
+            max_handshake_attempts: None,
+            persistent_keepalive_interval: None,
         }
     }
 }
@@ -366,8 +496,70 @@ impl AmneziaWgConfig {
                 "AmneziaWG s4 must be <= {AMNEZIAWG_MAX_S4}"
             )));
         }
-        if u32::from(self.s1) + 56 == u32::from(self.s2) {
+        if let Some(key) = &self.header_protection_key {
+            if key.0.iter().all(|&b| b == 0) {
+                return Err(invalid(
+                    "AmneziaWG header_protection_key must not be all-zero",
+                ));
+            }
+            for (name, val) in [
+                ("s1", self.s1),
+                ("s2", self.s2),
+                ("s3", self.s3),
+                ("s4", self.s4),
+            ] {
+                if val < AMNEZIAWG_HEADER_CIPHER_NONCE_SIZE {
+                    return Err(invalid(format!(
+                        "AmneziaWG {name} must be >= {AMNEZIAWG_HEADER_CIPHER_NONCE_SIZE} when header_protection_key is set"
+                    )));
+                }
+            }
+        } else if u32::from(self.s1) + 56 == u32::from(self.s2) {
             return Err(invalid("AmneziaWG s1 + 56 must not equal s2"));
+        }
+        if let Some(pad) = self.content_padding_addition {
+            if pad.min > pad.max {
+                return Err(invalid(
+                    "AmneziaWG content_padding_addition min must not exceed max",
+                ));
+            }
+            if pad.max > AMNEZIAWG_MAX_CONTENT_PADDING {
+                return Err(invalid(format!(
+                    "AmneziaWG content_padding_addition must be <= {AMNEZIAWG_MAX_CONTENT_PADDING}"
+                )));
+            }
+        }
+        for (name, range) in [
+            ("rekey_after_time", self.rekey_after_time),
+            ("rekey_timeout", self.rekey_timeout),
+            ("reject_after_time", self.reject_after_time),
+            ("keepalive_timeout", self.keepalive_timeout),
+            ("max_handshake_attempts", self.max_handshake_attempts),
+            (
+                "persistent_keepalive_interval",
+                self.persistent_keepalive_interval,
+            ),
+        ] {
+            if let Some(r) = range {
+                if r.min > r.max {
+                    return Err(invalid(format!("AmneziaWG {name} min must not exceed max")));
+                }
+                if name != "persistent_keepalive_interval" && r.min == 0 {
+                    return Err(invalid(format!("AmneziaWG {name} must be >= 1")));
+                }
+                if name == "persistent_keepalive_interval" && r.max > 0 && r.min == 0 {
+                    return Err(invalid(
+                        "AmneziaWG persistent_keepalive_interval min must be >= 1 when enabled",
+                    ));
+                }
+            }
+        }
+        if let (Some(rekey), Some(reject)) = (self.rekey_after_time, self.reject_after_time)
+            && rekey.max >= reject.min
+        {
+            return Err(invalid(
+                "AmneziaWG rekey_after_time max must be less than reject_after_time min",
+            ));
         }
         let ranges = [self.h1, self.h2, self.h3, self.h4];
         for range in ranges {
@@ -414,6 +606,52 @@ impl AmneziaWgConfig {
                 max: self.h4.max,
             },
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn to_timer_params(&self) -> Option<gotatun::noise::TimerParams> {
+        use std::time::Duration;
+        if self.rekey_after_time.is_none()
+            && self.rekey_timeout.is_none()
+            && self.reject_after_time.is_none()
+            && self.keepalive_timeout.is_none()
+            && self.max_handshake_attempts.is_none()
+            && self.persistent_keepalive_interval.is_none()
+        {
+            return None;
+        }
+        const MAX_JITTER: Duration = Duration::from_millis(333);
+        let mut params = gotatun::noise::TimerParams::default();
+        if let Some(r) = self.keepalive_timeout {
+            params.keepalive_timeout =
+                Duration::from_secs(u64::from(r.min))..=Duration::from_secs(u64::from(r.max));
+        }
+        if let Some(r) = self.rekey_timeout {
+            params.rekey_timeout = Duration::from_secs(u64::from(r.min))
+                ..=(Duration::from_secs(u64::from(r.max)) + MAX_JITTER);
+        }
+        if self.keepalive_timeout.is_some() || self.rekey_timeout.is_some() {
+            let ka_hi = *params.keepalive_timeout.end();
+            let rekey_lo = *params.rekey_timeout.start();
+            let rekey_hi_with_jitter = *params.rekey_timeout.end();
+            params.new_handshake_timeout = (ka_hi + rekey_lo)..=(ka_hi + rekey_hi_with_jitter);
+        }
+        if let Some(r) = self.rekey_after_time {
+            params.rekey_after_time =
+                Duration::from_secs(u64::from(r.min))..=Duration::from_secs(u64::from(r.max));
+        }
+        if let Some(r) = self.reject_after_time {
+            params.reject_after_time =
+                Duration::from_secs(u64::from(r.min))..=Duration::from_secs(u64::from(r.max));
+        }
+        if let Some(r) = self.max_handshake_attempts {
+            params.max_handshake_attempts = Some(u32::from(r.min)..=u32::from(r.max));
+        }
+        if let Some(r) = self.persistent_keepalive_interval {
+            params.persistent_keepalive =
+                Some(Duration::from_secs(u64::from(r.min))..=Duration::from_secs(u64::from(r.max)));
+        }
+        Some(params)
     }
 }
 
@@ -1076,11 +1314,11 @@ i2: "<b 0xdeadbeef>"
             "jc: 129\njmin: 10\njmax: 20",
             "jc: 3\njmin: 0\njmax: 50",
             "jc: 3\njmin: 60\njmax: 50",
-            "jc: 1\njmin: 10\njmax: 1281",
+            "jc: 1\njmin: 10\njmax: 1401",
             "s1: 1133",
             "s2: 1189",
             "s3: 1217",
-            "s4: 33",
+            "s4: 1025",
             "s1: 10\ns2: 66",
             "h1: \"100-200\"\nh2: \"200-300\"",
             "h1: 50\nh4: \"40-60\"",
@@ -1088,9 +1326,17 @@ i2: "<b 0xdeadbeef>"
             "i1: \"<b 0x123>\"",
             "i1: \"<b deadbeef>\"",
             "i1: \"<r 0>\"",
-            "i1: \"<r 1281>\"",
+            "i1: \"<r 1401>\"",
             "i1: \"<unknown 4>\"",
             "i1: \"plain text\"",
+            // AWG 3.1 invalid cases: all-zero HPK, S1..S4 < 12 with HPK, rekey >= reject, zero timer.
+            "s1: 32\ns2: 32\ns3: 32\ns4: 32\nheader_protection_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "s1: 11\ns2: 32\ns3: 32\ns4: 32\nheader_protection_key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "s1: 32\ns2: 32\ns3: 32\ns4: 8\nheader_protection_key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "content_padding_addition: \"0-1025\"",
+            "rekey_after_time: \"120-180\"\nreject_after_time: \"170-190\"",
+            "rekey_timeout: 0",
+            "persistent_keepalive_interval: \"0-25\"",
         ] {
             let parsed: AmneziaWgConfig = serde_yaml::from_str(bad_yaml).unwrap();
             assert!(
@@ -1099,7 +1345,42 @@ i2: "<b 0xdeadbeef>"
             );
         }
 
-        // Inverted header range fails at deserialize time.
+        // Valid AWG 3.1 profile round-trips cleanly (including equal S1..S4 >= 12 and s1 + 56 == s2).
+        let awg31_yaml = r#"
+jc: 5
+jmin: 50
+jmax: 1400
+s1: 32
+s2: 88
+s3: 32
+s4: 32
+h1: "1148951668-1148951700"
+h2: "1900000000-1900000050"
+h3: "2100000001-2100000010"
+h4: "3200000000-3200000010"
+i1: "<b 0xc70000000108><r 16><t>"
+header_protection_key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+content_padding_addition: "0-64"
+random_trailers: true
+disable_cookies: true
+rekey_after_time: "100-120"
+rekey_timeout: "4-6"
+reject_after_time: "160-180"
+keepalive_timeout: "10-15"
+max_handshake_attempts: "15-20"
+persistent_keepalive_interval: "20-25"
+"#;
+        let cfg31: AmneziaWgConfig = serde_yaml::from_str(awg31_yaml).unwrap();
+        cfg31.validate().unwrap();
+        let serialized31 = serde_yaml::to_string(&cfg31).unwrap();
+        let reparsed31: AmneziaWgConfig = serde_yaml::from_str(&serialized31).unwrap();
+        assert_eq!(cfg31, reparsed31);
+        assert!(cfg31.to_timer_params().is_some());
+
+        // Inverted header/u16 ranges fail at deserialize time.
         assert!(serde_yaml::from_str::<AmneziaWgConfig>("h1: \"200-100\"").is_err());
+        assert!(
+            serde_yaml::from_str::<AmneziaWgConfig>("content_padding_addition: \"64-10\"").is_err()
+        );
     }
 }

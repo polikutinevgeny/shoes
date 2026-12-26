@@ -2347,3 +2347,92 @@ async fn amneziawg_v2_loopback_tcp_and_udp_echo_and_mismatch_rejection() {
     );
     running.stop().await;
 }
+
+#[tokio::test]
+async fn amneziawg_v31_loopback_tcp_and_udp_echo_and_key_mismatch_rejection() {
+    use serde_json::json;
+
+    let make_awg_pair =
+        |port: u16, server_awg: serde_json::Value, client_awg: serde_json::Value| {
+            let mut server = config::server(port);
+            server["rules"] = json!([{"masks": ["0.0.0.0/0", "::/0"], "action": "allow"}]);
+            server["protocol"]["amneziawg"] = server_awg;
+            let mut client = config::client(port);
+            client["client_group"] = json!("client");
+            client["client_chains"][0]["protocol"]["amneziawg"] = client_awg;
+            let mut socks = config::socks(0);
+            socks["rules"][0]["client_chain"] = json!("client");
+            serde_yaml::to_string(&json!([server, client, socks])).unwrap()
+        };
+
+    let awg31 = json!({
+        "jc": 5,
+        "jmin": 50,
+        "jmax": 900,
+        "s1": 32,
+        "s2": 32,
+        "s3": 32,
+        "s4": 32,
+        "h1": "1148951668-1148951700",
+        "h2": "1900000000-1900000050",
+        "h3": "2100000001-2100000010",
+        "h4": "3200000000-3200000010",
+        "i1": "<b 0xc70000000108><r 24><t>",
+        "header_protection_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        "content_padding_addition": "0-64",
+        "random_trailers": true,
+        "disable_cookies": true,
+        "rekey_after_time": "100-120",
+        "rekey_timeout": "4-6",
+        "reject_after_time": "160-180",
+        "keepalive_timeout": "10-15",
+        "max_handshake_attempts": "15-20",
+        "persistent_keepalive_interval": "20-25",
+    });
+
+    // 1. Matching AmneziaWG 3.1 client <-> server completes handshake + TCP/UDP echo.
+    let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    let yaml = make_awg_pair(port, awg31.clone(), awg31.clone());
+    let mut configs = validate(&yaml).unwrap();
+    let prepared = Prepared::new(&mut configs).await.unwrap();
+    drop(reservation);
+    let mut running = start_prepared(&prepared).await;
+
+    let (tcp, udp, _echoes) = echo_servers(false).await;
+    let connector = prepared.endpoints[CLIENT].connector.clone();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        check_echo(connector.as_ref(), tcp, udp),
+    )
+    .await
+    .expect("AmneziaWG 3.1 echo timed out");
+    running.stop().await;
+
+    // 2. Wrong header_protection_key must fail handshake.
+    let mut wrong_client_awg = awg31.clone();
+    wrong_client_awg["header_protection_key"] =
+        json!("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=");
+    let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    let yaml = make_awg_pair(port, awg31, wrong_client_awg);
+    let mut configs = validate(&yaml).unwrap();
+    let prepared = Prepared::new(&mut configs).await.unwrap();
+    drop(reservation);
+    let mut running = start_prepared(&prepared).await;
+
+    let (tcp, _udp, _echoes) = echo_servers(false).await;
+    let connector = prepared.endpoints[CLIENT].connector.clone();
+    let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let target = ResolvedLocation::from(NetLocation::from_ip_addr(tcp.ip(), tcp.port()));
+    let mismatch = tokio::time::timeout(
+        Duration::from_millis(800),
+        connector.connect(&resolver, &target),
+    )
+    .await;
+    assert!(
+        mismatch.is_err() || matches!(mismatch, Ok(Err(_))),
+        "mismatched header_protection_key unexpectedly connected"
+    );
+    running.stop().await;
+}

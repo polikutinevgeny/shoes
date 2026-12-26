@@ -688,7 +688,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -920,7 +920,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.3"
-source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=e3926705a63b59b264a9ae0c1e44b976e8373ba8#e3926705a63b59b264a9ae0c1e44b976e8373ba8"
 dependencies = [
  "aead",
  "base64 0.22.1",
@@ -960,7 +960,7 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=e3926705a63b59b264a9ae0c1e44b976e8373ba8#e3926705a63b59b264a9ae0c1e44b976e8373ba8"
 dependencies = [
  "aws-lc-rs",
  "x25519-dalek",
@@ -969,7 +969,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=e3926705a63b59b264a9ae0c1e44b976e8373ba8#e3926705a63b59b264a9ae0c1e44b976e8373ba8"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -2297,7 +2297,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2599,7 +2599,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2847,6 +2847,7 @@ dependencies = [
  "blake2",
  "blake3",
  "bytes",
+ "chacha20",
  "chrono",
  "dashmap",
  "digest",
@@ -3138,10 +3139,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3637,7 +3638,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
