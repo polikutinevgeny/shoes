@@ -814,8 +814,9 @@ pub enum ServerProxyConfig {
         udp_enabled: bool,
     },
     Vless {
+        #[serde(alias = "user_ids")]
         #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        user_id: String,
+        user_id: OneOrSome<String>,
         #[serde(
             default,
             skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled"
@@ -840,8 +841,9 @@ pub enum ServerProxyConfig {
         fallback: Option<NetLocation>,
     },
     Trojan {
+        #[serde(alias = "passwords")]
         #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
+        password: OneOrSome<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
     },
@@ -890,8 +892,9 @@ pub enum ServerProxyConfig {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
+        #[serde(alias = "passwords")]
         #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
+        password: OneOrSome<String>,
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
@@ -1030,7 +1033,7 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     Vless {
-        user_id: crate::config::Compiled<[u8; 16]>,
+        user_id: OneOrSome<crate::config::Compiled<[u8; 16]>>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1042,7 +1045,7 @@ pub enum ResolvedServerProxyConfig {
         fallback: Option<NetLocation>,
     },
     Trojan {
-        password: String,
+        password: OneOrSome<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
     },
@@ -1075,7 +1078,7 @@ pub enum ResolvedServerProxyConfig {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
-        password: String,
+        password: OneOrSome<String>,
         udp_enabled: bool,
     },
     TuicV5 {

@@ -207,7 +207,14 @@ impl Inline for ResolvedServerProxyConfig {
                 udp_enabled,
                 fallback,
             } => Self::Vless {
-                user_id: Compiled::uuid(user_id).unwrap(),
+                user_id: match user_id {
+                    crate::option_util::OneOrSome::One(u) => {
+                        crate::option_util::OneOrSome::One(Compiled::uuid(u).unwrap())
+                    }
+                    crate::option_util::OneOrSome::Some(us) => crate::option_util::OneOrSome::Some(
+                        us.into_iter().map(|u| Compiled::uuid(u).unwrap()).collect(),
+                    ),
+                },
                 decryption,
                 vision,
                 encryption_limits,

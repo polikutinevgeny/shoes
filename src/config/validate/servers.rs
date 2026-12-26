@@ -253,14 +253,19 @@ pub(super) fn validate_server_auth(protocol: &ServerProxyConfig) -> std::io::Res
             password,
             shadowsocks,
         } => {
-            validate_nonempty_secret(password, "Trojan")?;
+            for secret in password.iter() {
+                validate_nonempty_secret(secret, "Trojan")?;
+            }
             if let Some(ShadowsocksConfig::Legacy { password, .. }) = shadowsocks {
                 validate_nonempty_secret(password, "Trojan Shadowsocks")?;
             }
         }
-        ServerProxyConfig::Snell { password, .. }
-        | ServerProxyConfig::Hysteria2 { password, .. }
-        | ServerProxyConfig::TuicV5 { password, .. } => {
+        ServerProxyConfig::Hysteria2 { password, .. } => {
+            for secret in password.iter() {
+                validate_nonempty_secret(secret, "Hysteria2")?;
+            }
+        }
+        ServerProxyConfig::Snell { password, .. } | ServerProxyConfig::TuicV5 { password, .. } => {
             validate_nonempty_secret(password, &protocol.to_string())?;
         }
         ServerProxyConfig::Shadowsocks { config, .. } => {
@@ -614,7 +619,7 @@ pub(super) fn resolve_server_proxy_config(
             udp_enabled,
             fallback,
         } => {
-            let user_id = Compiled::uuid(user_id)?;
+            let user_id = plan_ops::map_one(user_id, &mut Compiled::uuid)?;
             if decryption.is_disabled() {
                 if vision || encryption_limits.is_some() {
                     return Err(std::io::Error::new(

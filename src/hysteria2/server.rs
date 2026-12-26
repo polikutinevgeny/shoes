@@ -45,7 +45,7 @@ pub(crate) mod fuzzing;
 async fn process_connection(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    password: Arc<str>,
+    passwords: Arc<[Arc<str>]>,
     conn: quinn::Connecting,
     udp_enabled: bool,
 ) -> std::io::Result<()> {
@@ -69,21 +69,23 @@ async fn process_connection(
             .await
             .map_err(|e| std::io::Error::other(format!("H3 connection setup failed: {e}")))?;
 
-    // Per sing-box reference, authentication timeout is 3 seconds
+    // Per sing-box reference, authentication timeout is 3 seconds.
+    // Close with an empty reason phrase so active probers do not observe
+    // Hysteria-specific error strings in QUIC CONNECTION_CLOSE frames.
     match timeout(
         AUTH_TIMEOUT,
-        auth_connection(&mut h3_conn, &password, udp_enabled),
+        auth_connection(&mut h3_conn, &passwords, udp_enabled),
     )
     .await
     {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            connection.close(CLOSE_ERR_CODE_OK.into(), b"auth failed");
+            connection.close(CLOSE_ERR_CODE_OK.into(), b"");
             return Err(e);
         }
         Err(_elapsed) => {
             error!("Authentication timeout");
-            connection.close(CLOSE_ERR_CODE_OK.into(), b"auth timeout");
+            connection.close(CLOSE_ERR_CODE_OK.into(), b"");
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "authentication timeout",
@@ -152,7 +154,10 @@ async fn process_connection(
     }
 }
 
-fn validate_auth_request<T>(req: http::Request<T>, password: &str) -> std::io::Result<()> {
+fn validate_auth_request<T, S: AsRef<str>>(
+    req: http::Request<T>,
+    passwords: &[S],
+) -> std::io::Result<()> {
     if req.uri() != "https://hysteria/auth" {
         return Err(std::io::Error::other(format!(
             "unexpected uri: {}",
@@ -176,7 +181,11 @@ fn validate_auth_request<T>(req: http::Request<T>, password: &str) -> std::io::R
     let auth_str = auth_value
         .to_str()
         .map_err(|e| std::io::Error::other(format!("invalid auth header value: {e}")))?;
-    if !bool::from(auth_str.as_bytes().ct_eq(password.as_bytes())) {
+    let mut matched = subtle::Choice::from(0u8);
+    for password in passwords {
+        matched |= auth_str.as_bytes().ct_eq(password.as_ref().as_bytes());
+    }
+    if !bool::from(matched) {
         return Err(std::io::Error::other("incorrect auth password"));
     }
 
@@ -194,7 +203,7 @@ fn generate_ascii_string() -> String {
 
 async fn auth_connection(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, bytes::Bytes>,
-    password: &str,
+    passwords: &[Arc<str>],
     udp_enabled: bool,
 ) -> std::io::Result<()> {
     loop {
@@ -207,7 +216,7 @@ async fn auth_connection(
                 let (req, mut stream) = resolver.resolve_request().await.map_err(|err| {
                     std::io::Error::other(format!("Failed to resolve request: {err}"))
                 })?;
-                match validate_auth_request(req, password) {
+                match validate_auth_request(req, passwords) {
                     Ok(()) => {
                         let resp = http::Response::builder()
                             .status(http::status::StatusCode::from_u16(233).unwrap())
@@ -632,7 +641,7 @@ pub(crate) async fn relay_tcp_stream(
 pub fn start_hysteria2_server(
     bind_addresses: &[SocketAddr],
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
-    hysteria2_password: Arc<str>,
+    hysteria2_passwords: Arc<[Arc<str>]>,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
@@ -658,7 +667,7 @@ pub fn start_hysteria2_server(
             process_connection(
                 client_proxy_selector.clone(),
                 resolver.clone(),
-                hysteria2_password.clone(),
+                hysteria2_passwords.clone(),
                 conn,
                 udp_enabled,
             )
@@ -999,7 +1008,12 @@ mod auth_tests {
     #[test]
     fn auth_requires_the_auth_endpoint_post_and_the_exact_password() {
         let valid = auth_request("https://hysteria/auth", "POST", Some(b"secret"));
-        assert!(validate_auth_request(valid, "secret").is_ok());
+        assert!(validate_auth_request(valid, &["secret"]).is_ok());
+        // Multi-user password list accepts any configured secret and rejects others.
+        let second = auth_request("https://hysteria/auth", "POST", Some(b"second-secret"));
+        assert!(validate_auth_request(second, &["secret", "second-secret"]).is_ok());
+        let revoked = auth_request("https://hysteria/auth", "POST", Some(b"revoked"));
+        assert!(validate_auth_request(revoked, &["secret", "second-secret"]).is_err());
         for (uri, method, auth) in [
             ("https://hysteria/auth", "POST", Some(&b"wrong"[..])),
             ("https://hysteria/auth", "POST", Some(b"secre")),
@@ -1013,7 +1027,7 @@ mod auth_tests {
         ] {
             let request = auth_request(uri, method, auth);
             assert!(
-                validate_auth_request(request, "secret").is_err(),
+                validate_auth_request(request, &["secret"]).is_err(),
                 "{method} {uri} {auth:?}"
             );
         }
@@ -1029,7 +1043,7 @@ mod auth_tests {
                 process_connection(
                     Arc::new(ClientProxySelector::new(Vec::new())),
                     Arc::new(crate::resolver::NativeResolver::new()),
-                    "secret".into(),
+                    Arc::from([Arc::<str>::from("secret"), Arc::<str>::from("other")]),
                     incoming.accept().unwrap(),
                     true,
                 )
@@ -1042,7 +1056,7 @@ mod auth_tests {
             let driving = tokio::spawn(async move {
                 let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
             });
-            for (password, status) in [("wrong", 404), ("secret", 233)] {
+            for (password, status) in [("wrong", 404), ("other", 233)] {
                 let mut stream = sender
                     .send_request(auth_request(
                         "https://hysteria/auth",
@@ -1059,6 +1073,56 @@ mod auth_tests {
                 }
             }
             assert!(!serving.is_finished());
+            driving.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_probe_timeout_closes_with_empty_reason() {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let (server, client) = crate::quic_endpoint::test_endpoints();
+            let address = server.local_addr().unwrap();
+            let serving = tokio::spawn(async move {
+                let incoming = server.accept().await.unwrap();
+                process_connection(
+                    Arc::new(ClientProxySelector::new(Vec::new())),
+                    Arc::new(crate::resolver::NativeResolver::new()),
+                    Arc::from([Arc::<str>::from("secret")]),
+                    incoming.accept().unwrap(),
+                    true,
+                )
+                .await
+            });
+            let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+            let close_conn = connection.clone();
+            let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
+                .await
+                .unwrap();
+            let driving = tokio::spawn(async move {
+                let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let mut stream = sender
+                .send_request(auth_request("https://example.test/", "GET", None))
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status().as_u16(), 404);
+            let close_err = close_conn.closed().await;
+            match close_err {
+                quinn::ConnectionError::ApplicationClosed(frame) => {
+                    assert_eq!(frame.error_code, CLOSE_ERR_CODE_OK.into());
+                    assert!(
+                        frame.reason.is_empty(),
+                        "close reason leaked: {:?}",
+                        frame.reason
+                    );
+                }
+                other => panic!("expected ApplicationClosed with empty reason, got {other:?}"),
+            }
+            let _ = serving.await;
             driving.abort();
         })
         .await

@@ -253,8 +253,10 @@ fn create_handler(
                 };
                 Some(service.clone())
             };
-            Box::new(VlessTcpServerHandler::from_uuid(
-                Box::new(user_id.value),
+            let user_ids: Box<[[u8; 16]]> =
+                user_id.into_vec().into_iter().map(|u| u.value).collect();
+            Box::new(VlessTcpServerHandler::from_uuids(
+                user_ids,
                 udp_enabled,
                 client_proxy_selector.clone(),
                 resolver.clone(),
@@ -266,8 +268,8 @@ fn create_handler(
         ResolvedServerProxyConfig::Trojan {
             password,
             shadowsocks,
-        } => Box::new(TrojanTcpServerHandler::new_server(
-            &password,
+        } => Box::new(TrojanTcpServerHandler::new_server_multi(
+            password.as_slice(),
             &shadowsocks,
             client_proxy_selector.clone(),
             resolver.clone(),
@@ -437,7 +439,7 @@ fn create_vision_vless_config(
     };
 
     Ok(VisionVlessConfig {
-        user_id: Box::new(user_id.value),
+        user_ids: user_id.as_slice().iter().map(|u| u.value).collect(),
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
     })

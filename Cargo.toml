@@ -21,7 +21,7 @@ resolver = "3"
 
 [patch.crates-io]
 # REALITY + ClientHelloProfile patches on stable rustls: reality-profile/0.23.49. Pins the patched commit, not the branch.
-rustls = { git = "https://github.com/polikutinevgeny/rustls", rev = "7135edcb21221311df7666a7d4fcb873e032ae88" }
+rustls = { git = "https://github.com/polikutinevgeny/rustls", rev = "13bb915e68b0c7a6319fc979049e6129d93c941d" }
 # VLESS Encryption derives keys from arbitrary-byte contexts; upstream derive_key only accepts UTF-8.
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
 # Preserves empty DATA probes and stream-scoped HEADERS limits for Shoes and Hickory.

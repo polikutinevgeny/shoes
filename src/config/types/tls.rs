@@ -85,7 +85,7 @@ const FIREFOX_SIGNATURE_SCHEMES: [rustls::SignatureScheme; 11] = [
     rustls::SignatureScheme::RSA_PKCS1_SHA1,
 ];
 
-const FIREFOX_EXTENSION_ORDER: [u16; 15] = [
+const FIREFOX_EXTENSION_ORDER: [u16; 16] = [
     0x0000, // server_name
     0x0017, // extended_master_secret
     0xff01, // renegotiation_info
@@ -94,12 +94,13 @@ const FIREFOX_EXTENSION_ORDER: [u16; 15] = [
     0x0023, // session_ticket
     0x0010, // application_layer_protocol_negotiation
     0x0005, // status_request
-    0x001b, // compress_certificate
+    0x0012, // signed_certificate_timestamp
     0x0033, // key_share
     0x002b, // supported_versions
     0x000d, // signature_algorithms
     0x002d, // psk_key_exchange_modes
     0x001c, // record_size_limit
+    0x001b, // compress_certificate
     0xfe0d, // encrypted_client_hello
 ];
 
@@ -145,7 +146,7 @@ impl TlsClientFingerprint {
                 }
             }
             Self::Firefox => {
-                let mut extensions = Vec::new();
+                let mut extensions = vec![rustls::RawExtension::empty(0x0012)];
                 if !is_quic {
                     extensions.push(rustls::RawExtension {
                         typ: 0xff01,
@@ -465,6 +466,7 @@ mod tests {
         assert_eq!(ff_suites, FIREFOX_CIPHER_SUITES);
         let ff_types: Vec<u16> = ff_exts.iter().map(|(t, _)| *t).collect();
         assert!(!ff_types.iter().copied().any(is_grease));
+        assert!(ff_types.contains(&0x0012)); // SCT
         assert!(ff_types.contains(&0x001c)); // record_size_limit
         assert!(ff_types.contains(&0xfe0d)); // GREASE ECH
         let expected_present: Vec<u16> = FIREFOX_EXTENSION_ORDER
@@ -473,5 +475,25 @@ mod tests {
             .filter(|t| ff_types.contains(t))
             .collect();
         assert_eq!(&ff_types[..expected_present.len()], &expected_present[..]);
+
+        // Browser profiles prefer X25519MLKEM768 + X25519 key shares (not SECP384R1).
+        for (_, exts) in [(&suites, &exts), (&ff_suites, &ff_exts)] {
+            let ks = exts
+                .iter()
+                .find(|(t, _)| *t == 0x0033)
+                .map(|(_, p)| p.as_slice())
+                .expect("key_share extension");
+            let mut pos = 2usize;
+            let mut groups = Vec::new();
+            while pos + 4 <= ks.len() {
+                let g = u16::from_be_bytes([ks[pos], ks[pos + 1]]);
+                let len = u16::from_be_bytes([ks[pos + 2], ks[pos + 3]]) as usize;
+                pos += 4 + len;
+                if !is_grease(g) {
+                    groups.push(g);
+                }
+            }
+            assert_eq!(groups, vec![0x11ec, 0x001d]);
+        }
     }
 }

@@ -562,7 +562,7 @@ async fn vision_target_plain_udp_preserves_preread_and_following_records() {
             let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
             let result = setup_custom_tls_vision_vless_server_stream(
                 tls,
-                &uuid,
+                &[uuid],
                 true,
                 Arc::new(ClientProxySelector::new(Vec::new())),
                 &resolver,
@@ -641,7 +641,7 @@ async fn vision_udp_client_uses_mux_and_exchanges_arbitrary_datagrams() {
                     ),
                     setup_custom_tls_vision_vless_server_stream(
                         CryptoTlsStream::new(right, server, Some(TlsDeframer::new())),
-                        &[7; 16],
+                        &[[7; 16]],
                         true,
                         Arc::new(ClientProxySelector::new(Vec::new())),
                         &resolver,
@@ -840,7 +840,7 @@ async fn vision_target_auth_fallback_preserves_all_plaintext() {
             let result =
                 super::super::vless_server_handler::setup_custom_tls_vision_vless_server_stream(
                     tls,
-                    &[7; 16],
+                    &[[7; 16]],
                     true,
                     Arc::new(ClientProxySelector::new(Vec::new())),
                     &resolver,

@@ -44,7 +44,7 @@ pub fn try_create_client_config_with_fingerprint(
     is_quic: bool,
 ) -> std::io::Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_details(
-        crypto_provider_with_groups(key_exchange_groups),
+        crypto_provider_for_client(key_exchange_groups, client_fingerprint),
         crate::clock::time_provider(),
     );
     let builder = if tls13_only || key_exchange_groups.requires_hybrid() {
@@ -232,6 +232,30 @@ fn get_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn get_supported_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
     get_crypto_provider().signature_verification_algorithms
+}
+
+fn crypto_provider_for_client(
+    groups: &TlsKeyExchangeGroups,
+    fingerprint: TlsClientFingerprint,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    if groups.groups().is_some() {
+        return crypto_provider_with_groups(groups);
+    }
+    if fingerprint.is_none() {
+        return get_crypto_provider();
+    }
+    // Modern Chrome and Firefox order hybrid X25519MLKEM768 first, followed by
+    // X25519, secp256r1, and secp384r1 so the classical fallback key_share is
+    // X25519 rather than aws-lc-rs's default secp384r1.
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = (*get_crypto_provider()).clone();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
 }
 
 fn crypto_provider_with_groups(

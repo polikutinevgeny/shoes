@@ -113,14 +113,14 @@ fn protocols() {
     );
     check(
         &ServerProxyConfig::Trojan {
-            password: PASSWORD.into(),
+            password: crate::option_util::OneOrSome::One(PASSWORD.into()),
             shadowsocks: None,
         },
         secrets,
     );
     check(
         &server::ResolvedServerProxyConfig::Trojan {
-            password: PASSWORD.into(),
+            password: crate::option_util::OneOrSome::One(PASSWORD.into()),
             shadowsocks: None,
         },
         secrets,
@@ -304,7 +304,7 @@ fn vision_and_reality() {
         secrets,
     );
     let inner_protocol = InnerProtocol::VisionVless(VisionVlessConfig {
-        user_id: Box::new([0xab; 16]),
+        user_ids: Box::new([[0xab; 16]]),
         udp_enabled: false,
         fallback: None,
     });

@@ -30,7 +30,7 @@ use super::vless_util::{
 };
 
 pub struct VlessTcpServerHandler {
-    user_id: Box<[u8]>,
+    user_ids: Box<[[u8; 16]]>,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
@@ -60,8 +60,11 @@ impl VlessTcpServerHandler {
         encryption: Option<Arc<ServerEncryption>>,
         vision: bool,
     ) -> std::io::Result<Self> {
-        Self::from_uuid(
-            parse_uuid(user_id)?.into_boxed_slice(),
+        let uuid: [u8; 16] = parse_uuid(user_id)?.try_into().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid UUID length")
+        })?;
+        Self::from_uuids(
+            vec![uuid].into_boxed_slice(),
             udp_enabled,
             proxy_selector,
             resolver,
@@ -70,8 +73,8 @@ impl VlessTcpServerHandler {
             vision,
         )
     }
-    pub(crate) fn from_uuid(
-        user_id: Box<[u8]>,
+    pub(crate) fn from_uuids(
+        user_ids: Box<[[u8; 16]]>,
         udp_enabled: bool,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
@@ -79,6 +82,12 @@ impl VlessTcpServerHandler {
         encryption: Option<Arc<ServerEncryption>>,
         vision: bool,
     ) -> std::io::Result<Self> {
+        if user_ids.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "VLESS server requires at least one user_id",
+            ));
+        }
         if (vision && encryption.is_none()) || (encryption.is_some() && fallback.is_some()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -86,7 +95,7 @@ impl VlessTcpServerHandler {
             ));
         }
         Ok(Self {
-            user_id,
+            user_ids,
             udp_enabled,
             proxy_selector,
             resolver,
@@ -121,7 +130,7 @@ enum Authentication<S> {
 /// `before_relay` runs before the fallback reads from the stream.
 async fn authenticate<S, F>(
     mut stream: S,
-    user_id: &[u8],
+    user_ids: &[[u8; 16]],
     fallback: Option<(&NetLocation, &Arc<dyn Resolver>)>,
     before_relay: F,
 ) -> std::io::Result<Authentication<S>>
@@ -133,8 +142,12 @@ where
     let client_version = reader.peek_u8(&mut stream).await?;
     let rejection = if client_version == 0 {
         let header = reader.peek_slice(&mut stream, 17).await?;
-        // Takes the same time for every unknown user ID.
-        if user_id.ct_eq(&header[1..]).unwrap_u8() == 1 {
+        // Checks every configured user ID in constant time without short-circuiting.
+        let mut matched = subtle::Choice::from(0u8);
+        for candidate in user_ids {
+            matched |= candidate.ct_eq(&header[1..]);
+        }
+        if bool::from(matched) {
             let mut request_user_id = [0u8; 16];
             request_user_id.copy_from_slice(&header[1..]);
             reader.consume(17);
@@ -179,7 +192,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
             if self.vision {
                 return setup_vision_vless_server_stream(
                     stream,
-                    &self.user_id,
+                    &self.user_ids,
                     self.udp_enabled,
                     self.proxy_selector.clone(),
                     &self.resolver,
@@ -192,7 +205,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
         }
         let (mut server_stream, mut stream_reader) = match authenticate(
             server_stream,
-            &self.user_id,
+            &self.user_ids,
             self.fallback
                 .as_ref()
                 .map(|fallback| (fallback, &self.resolver)),
@@ -322,7 +335,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
 /// Sets up legacy Vision over a record-preserving TLS transport.
 pub(crate) async fn setup_custom_tls_vision_vless_server_stream<S>(
     tls_stream: S,
-    user_id: &[u8],
+    user_ids: &[[u8; 16]],
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
@@ -333,7 +346,7 @@ where
 {
     setup_vision_vless_server_stream(
         tls_stream,
-        user_id,
+        user_ids,
         udp_enabled,
         proxy_selector,
         resolver,
@@ -345,7 +358,7 @@ where
 
 async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
     tls_stream: S,
-    user_id: &[u8],
+    user_ids: &[[u8; 16]],
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
@@ -356,7 +369,7 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
     tls_stream.require_record_framing()?;
     let (mut tls_stream, mut stream_reader, user_uuid) = match authenticate(
         tls_stream,
-        user_id,
+        user_ids,
         fallback.as_ref().map(|fallback| (fallback, resolver)),
         VisionTransport::allow_streaming_reads,
     )
@@ -540,6 +553,39 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn multi_user_accepts_every_configured_uuid_and_rejects_others() {
+        let u1: [u8; 16] = parse_uuid(USER_ID).unwrap().try_into().unwrap();
+        let u2: [u8; 16] = parse_uuid("11111111-2222-4333-8444-555555555555")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let revoked: [u8; 16] = parse_uuid("99999999-8888-4777-9666-555555555555")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let server = VlessTcpServerHandler::from_uuids(
+            vec![u1, u2].into_boxed_slice(),
+            true,
+            Arc::new(ClientProxySelector::new(Vec::new())),
+            Arc::new(NativeResolver::new()),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        for (uid, expect_ok) in [(u1, true), (u2, true), (revoked, false)] {
+            let (mut client, stream) = tokio::io::duplex(256);
+            client
+                .write_all(&request(&uid, &[], COMMAND_TCP, LOCALHOST_80))
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+            let res = server.setup_server_stream(Box::new(stream)).await;
+            assert_eq!(res.is_ok(), expect_ok);
+        }
+    }
+
     fn request(user_id: &[u8], addon: &[u8], command: u8, destination: &[u8]) -> Vec<u8> {
         let mut request = vec![0];
         request.extend_from_slice(user_id);
@@ -716,12 +762,13 @@ mod tests {
     ) -> (io::Result<TcpServerSetupResult>, bool) {
         let streaming_reads = Arc::new(AtomicBool::new(false));
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+        let uid: [u8; 16] = parse_uuid(USER_ID).unwrap().try_into().unwrap();
         let result = setup_vision_vless_server_stream(
             RecordingTransport {
                 stream: server_io,
                 streaming_reads: streaming_reads.clone(),
             },
-            &parse_uuid(USER_ID).unwrap(),
+            &[uid],
             udp_enabled,
             Arc::new(ClientProxySelector::new(Vec::new())),
             &resolver,

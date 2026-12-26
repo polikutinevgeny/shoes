@@ -104,9 +104,9 @@ struct ShadowsocksData {
     key: Arc<Box<dyn ShadowsocksKey>>,
 }
 
-/// The password and the optional inner Shadowsocks layer that both sides of a connection use.
+/// The passwords and the optional inner Shadowsocks layer that a connection uses.
 struct TrojanCredentials {
-    password_hash: Box<[u8]>,
+    password_hashes: Box<[[u8; 56]]>,
     shadowsocks_data: Option<ShadowsocksData>,
 }
 
@@ -125,8 +125,11 @@ impl TrojanCredentials {
         ))
     }
 
-    fn new(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
-        let password_hash = create_password_hash(password);
+    fn new<S: AsRef<str>>(passwords: &[S], shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
+        let password_hashes: Box<[[u8; 56]]> = passwords
+            .iter()
+            .map(|password| create_password_hash(password.as_ref()))
+            .collect();
         let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
             ShadowsocksConfig::Legacy {
                 cipher,
@@ -147,7 +150,7 @@ impl TrojanCredentials {
         });
 
         Self {
-            password_hash,
+            password_hashes,
             shadowsocks_data,
         }
     }
@@ -172,14 +175,25 @@ pub struct TrojanTcpServerHandler {
 
 impl TrojanTcpServerHandler {
     /// Create a new handler for server use (with proxy_selector for routing)
+    #[cfg(test)]
     pub fn new_server(
         password: &str,
         shadowsocks_config: &Option<ShadowsocksConfig>,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
+        Self::new_server_multi(&[password], shadowsocks_config, proxy_selector, resolver)
+    }
+
+    /// Create a new handler for server use accepting any password in `passwords`.
+    pub fn new_server_multi<S: AsRef<str>>(
+        passwords: &[S],
+        shadowsocks_config: &Option<ShadowsocksConfig>,
+        proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+    ) -> Self {
         Self {
-            credentials: TrojanCredentials::new(password, shadowsocks_config),
+            credentials: TrojanCredentials::new(passwords, shadowsocks_config),
             proxy_selector,
             resolver,
         }
@@ -195,7 +209,7 @@ impl TrojanTcpClientHandler {
     /// Create a new handler for client use (no proxy_selector needed)
     pub fn new_client(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
         Self {
-            credentials: TrojanCredentials::new(password, shadowsocks_config),
+            credentials: TrojanCredentials::new(&[password], shadowsocks_config),
         }
     }
 }
@@ -214,22 +228,19 @@ impl TcpServerHandler for TrojanTcpServerHandler {
         // and handle the request as if it were a HTTP request.
         // TODO: implement http response
         let received_hash = stream_reader.read_line_bytes(&mut server_stream).await?;
-        if received_hash.len() != self.credentials.password_hash.len() {
+        if received_hash.len() != 56 {
             return Err(std::io::Error::other(format!(
-                "Invalid password hash length, expected {}, got {}",
-                self.credentials.password_hash.len(),
+                "Invalid password hash length, expected 56, got {}",
                 received_hash.len()
             )));
         }
 
-        // Use constant-time comparison to prevent timing attacks
-        if self
-            .credentials
-            .password_hash
-            .ct_eq(received_hash)
-            .unwrap_u8()
-            == 0
-        {
+        // Check every configured password hash in constant time without short-circuiting.
+        let mut matched = subtle::Choice::from(0u8);
+        for candidate in &self.credentials.password_hashes {
+            matched |= candidate.ct_eq(received_hash);
+        }
+        if !bool::from(matched) {
             return Err(std::io::Error::other("Invalid password hash"));
         }
 
@@ -297,9 +308,9 @@ impl TcpClientHandler for TrojanTcpClientHandler {
 
         let location_bytes = write_location_to_vec(remote_location.location())?;
         // Xray's Trojan inbound requires the credentials in its first read.
-        let mut header =
-            Vec::with_capacity(self.credentials.password_hash.len() + location_bytes.len() + 5);
-        header.extend_from_slice(&self.credentials.password_hash);
+        let password_hash = &self.credentials.password_hashes[0];
+        let mut header = Vec::with_capacity(password_hash.len() + location_bytes.len() + 5);
+        header.extend_from_slice(password_hash);
         header.extend_from_slice(&CRLF_BYTES);
         header.push(CMD_CONNECT);
         header.extend_from_slice(&location_bytes);
@@ -323,21 +334,17 @@ impl TcpClientHandler for TrojanTcpClientHandler {
     // async fn setup_client_udp_bidirectional(...)
 }
 
-fn create_password_hash(password: &str) -> Box<[u8]> {
+fn create_password_hash(password: &str) -> [u8; 56] {
     let digest = aws_lc_rs::digest::digest(&SHA224, password.as_bytes());
     let hash_bytes = digest.as_ref();
     let mut hex_str = String::with_capacity(hash_bytes.len() * 2);
     for b in hash_bytes {
         hex_str.push_str(&format!("{b:02x}"));
     }
-    let hex_bytes = hex_str.into_bytes().into_boxed_slice();
-    if hex_bytes.len() != 56 {
-        panic!(
-            "Invalid password hash length, expected 56, got {}",
-            hex_bytes.len()
-        );
-    }
-    hex_bytes
+    hex_str
+        .into_bytes()
+        .try_into()
+        .expect("SHA-224 hex digest is always 56 bytes")
 }
 
 #[cfg(test)]
@@ -443,6 +450,32 @@ mod tests {
                     .kind(),
                 kind
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_user_server_accepts_every_password_and_rejects_others() {
+        let server = TrojanTcpServerHandler::new_server_multi(
+            &["password", "second-secret"],
+            &None,
+            Arc::new(ClientProxySelector::new(vec![])),
+            Arc::new(NativeResolver::new()),
+        );
+        let location = NetLocation::from_str("example.com:443", None).unwrap();
+        for (pw, expect_ok) in [
+            ("password", true),
+            ("second-secret", true),
+            ("revoked", false),
+        ] {
+            let mut req = create_password_hash(pw).to_vec();
+            req.extend_from_slice(b"\r\n\x01");
+            req.extend_from_slice(&write_location_to_vec(&location).unwrap());
+            req.extend_from_slice(b"\r\n");
+            let (mut client, stream) = tokio::io::duplex(256);
+            client.write_all(&req).await.unwrap();
+            client.shutdown().await.unwrap();
+            let res = server.setup_server_stream(Box::new(stream)).await;
+            assert_eq!(res.is_ok(), expect_ok, "{pw}");
         }
     }
 

@@ -14,7 +14,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "syn
 # the root Cargo.toml of the same Shoes revision. scripts/check-embedding-patches.py checks this.
 [patch.crates-io]
 # REALITY + ClientHelloProfile patches on stable rustls: reality-profile/0.23.49. Pins the patched commit, not the branch.
-rustls = { git = "https://github.com/polikutinevgeny/rustls", rev = "7135edcb21221311df7666a7d4fcb873e032ae88" }
+rustls = { git = "https://github.com/polikutinevgeny/rustls", rev = "13bb915e68b0c7a6319fc979049e6129d93c941d" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
 # Preserves empty DATA probes and stream-scoped HEADERS limits for Shoes and Hickory.
 h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
