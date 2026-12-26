@@ -116,6 +116,11 @@ pub struct ClientQuicConfig {
         skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsClientFingerprint::is_none"
+    )]
+    pub client_fingerprint: super::tls::TlsClientFingerprint,
     #[serde(default = "default_true")]
     pub verify: bool,
     #[serde(alias = "server_fingerprint", default)]
@@ -148,6 +153,7 @@ impl Default for ClientQuicConfig {
     fn default() -> Self {
         Self {
             key_exchange_groups: Default::default(),
+            client_fingerprint: Default::default(),
             verify: true,
             server_fingerprints: NoneOrSome::Unspecified,
             sni_hostname: NoneOrOne::Unspecified,

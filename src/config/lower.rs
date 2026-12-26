@@ -64,6 +64,7 @@ pub(super) fn client_protocol(
                     mtu: config.mtu,
                     resource_limits: config.resource_limits,
                     peer_client_chain: carrier,
+                    amneziawg: config.amneziawg,
                 },
                 #[cfg(unix)]
                 endpoint_id: String::new(),
@@ -149,6 +150,7 @@ pub(super) fn client_protocol(
             sni_hostname,
             cipher_suites,
             vision,
+            client_fingerprint,
             protocol,
         } => {
             let decoded =
@@ -182,20 +184,24 @@ pub(super) fn client_protocol(
                 sni_hostname,
                 cipher_suites,
                 vision,
+                client_fingerprint,
                 protocol: Box::new(inner(*protocol)?),
             }
         }
         ClientProxyConfig::ShadowTls {
             password,
             sni_hostname,
+            client_fingerprint,
             protocol,
         } => ResolvedClientProxyConfig::ShadowTls {
             password,
             sni_hostname,
+            client_fingerprint,
             protocol: Box::new(inner(*protocol)?),
         },
         ClientProxyConfig::Tls(config) => ResolvedClientProxyConfig::Tls(ResolvedTlsClientConfig {
             key_exchange_groups: config.key_exchange_groups,
+            client_fingerprint: config.client_fingerprint,
             verify: config.verify,
             server_fingerprints: config.server_fingerprints,
             sni_hostname: config.sni_hostname,

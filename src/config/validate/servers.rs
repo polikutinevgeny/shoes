@@ -55,6 +55,7 @@ pub(super) fn resolve_server_config(
                 resource_limits: config.resource_limits,
                 bind_interface: config.bind_interface,
                 peer_client_chain,
+                amneziawg: config.amneziawg,
             }));
         return Ok(ResolvedServerConfig {
             name: server_config.name,

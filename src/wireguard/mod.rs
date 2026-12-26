@@ -1,3 +1,4 @@
+mod awg;
 mod detour;
 mod io;
 mod tcp_outcomes;
@@ -560,6 +561,7 @@ impl PreparedEndpoint {
             mtu,
             inbound,
             resource_limits,
+            amneziawg,
         } = &self.config;
         let new = &next.config;
         if inbound.is_some()
@@ -582,6 +584,7 @@ impl PreparedEndpoint {
             && bind_interface == &new.bind_interface
             && *mtu == new.mtu
             && resource_limits == &new.resource_limits
+            && amneziawg == &new.amneziawg
             && self.global_limits == next.global_limits
             && self
                 .peers
@@ -691,7 +694,14 @@ impl PreparedEndpoint {
             let refresh = StalePeerRefresh::new(self, local);
             (udp, released, peers, refresh, Some(gate))
         };
-        let mut device = DeviceBuilder::new()
+        let awg = config
+            .amneziawg
+            .as_ref()
+            .map(awg::AwgObfuscator::new)
+            .transpose()?
+            .map(Arc::new);
+        let udp = udp.with_awg(awg.clone());
+        let mut device_builder = DeviceBuilder::new()
             .with_udp(udp)
             .with_private_key(StaticSecret::from(config.private_key.0))
             .with_peers(peers)
@@ -703,12 +713,13 @@ impl PreparedEndpoint {
                     drops: stack.drops.clone(),
                 },
                 io::IpSource::new(stack.output.take().unwrap(), tx_gate, config.mtu),
-            )
-            .build()
-            .await
-            .map_err(|error| {
-                stdio::Error::other(format!("WireGuard device startup failed: {error}"))
-            })?;
+            );
+        if let Some(awg) = &awg {
+            device_builder = device_builder.with_wg_headers(awg.headers());
+        }
+        let mut device = device_builder.build().await.map_err(|error| {
+            stdio::Error::other(format!("WireGuard device startup failed: {error}"))
+        })?;
         let tcp = Arc::new(TcpOutcomes::default());
         *self.connector.active.lock() = Some(Arc::new(ActiveEndpoint {
             handle: stack.handle.clone(),

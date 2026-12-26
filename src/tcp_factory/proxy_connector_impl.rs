@@ -320,6 +320,7 @@ mod tests {
                         server_name: "localhost".try_into().unwrap(),
                         cipher_suites: vec![],
                         mldsa65_verify: None,
+                        client_fingerprint: Default::default(),
                     },
                     inner(),
                 )),

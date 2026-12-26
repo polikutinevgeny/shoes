@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use rustls::pki_types::pem::PemObject;
 
-use crate::config::TlsKeyExchangeGroups;
+use crate::config::{TlsClientFingerprint, TlsKeyExchangeGroups};
 
 #[cfg(test)]
 mod hybrid_tests;
@@ -17,6 +17,31 @@ pub fn try_create_client_config(
     client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
     tls13_only: bool,
     key_exchange_groups: &TlsKeyExchangeGroups,
+) -> std::io::Result<rustls::ClientConfig> {
+    try_create_client_config_with_fingerprint(
+        verify_webpki,
+        server_fingerprints,
+        alpn_protocols,
+        enable_sni,
+        client_key_and_cert,
+        tls13_only,
+        key_exchange_groups,
+        TlsClientFingerprint::None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_create_client_config_with_fingerprint(
+    verify_webpki: bool,
+    server_fingerprints: Vec<String>,
+    alpn_protocols: Vec<String>,
+    enable_sni: bool,
+    client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    tls13_only: bool,
+    key_exchange_groups: &TlsKeyExchangeGroups,
+    client_fingerprint: TlsClientFingerprint,
+    is_quic: bool,
 ) -> std::io::Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_details(
         crypto_provider_with_groups(key_exchange_groups),
@@ -86,6 +111,7 @@ pub fn try_create_client_config(
     if key_exchange_groups.requires_hybrid() {
         config.enable_early_data = false;
     }
+    client_fingerprint.apply_to_rustls(&mut config, is_quic);
     Ok(config)
 }
 

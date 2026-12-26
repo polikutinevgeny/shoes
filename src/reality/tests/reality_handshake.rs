@@ -709,3 +709,15 @@ fn reality_separate_and_observed_trailing_record_without_mldsa() {
         }
     }
 }
+
+#[test]
+fn reality_handshake_succeeds_with_chrome_and_firefox_fingerprints() {
+    use crate::config::TlsClientFingerprint;
+    for fp in [TlsClientFingerprint::Chrome, TlsClientFingerprint::Firefox] {
+        for group in [RealityGroup::X25519, RealityGroup::X25519MlKem768] {
+            let (mut cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
+            cc.client_fingerprint = fp;
+            handshake(cc, sc, group, target_records, 1);
+        }
+    }
+}

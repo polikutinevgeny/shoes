@@ -398,14 +398,25 @@ pub(super) struct Udp(Arc<Socket>);
 pub(super) struct Factory(Option<(UdpSender, UdpReceiver)>);
 
 #[derive(Clone)]
-pub(super) enum UdpSender {
+pub(super) enum UdpSenderInner {
     Direct(Udp),
     Detour(super::detour::Sender),
 }
 
-pub(super) enum UdpReceiver {
+pub(super) enum UdpReceiverInner {
     Direct(Udp),
     Detour(super::detour::Receiver),
+}
+
+#[derive(Clone)]
+pub(super) struct UdpSender {
+    pub(super) inner: UdpSenderInner,
+    awg: Option<Arc<super::awg::AwgObfuscator>>,
+}
+
+pub(super) struct UdpReceiver {
+    inner: UdpReceiverInner,
+    awg: Option<Arc<super::awg::AwgObfuscator>>,
 }
 
 impl Factory {
@@ -442,8 +453,14 @@ impl Factory {
         }));
         Ok((
             Self(Some((
-                UdpSender::Direct(udp.clone()),
-                UdpReceiver::Direct(udp),
+                UdpSender {
+                    inner: UdpSenderInner::Direct(udp.clone()),
+                    awg: None,
+                },
+                UdpReceiver {
+                    inner: UdpReceiverInner::Direct(udp),
+                    awg: None,
+                },
             ))),
             released,
             local,
@@ -453,9 +470,23 @@ impl Factory {
 
     pub fn detour(sender: super::detour::Sender, receiver: super::detour::Receiver) -> Self {
         Self(Some((
-            UdpSender::Detour(sender),
-            UdpReceiver::Detour(receiver),
+            UdpSender {
+                inner: UdpSenderInner::Detour(sender),
+                awg: None,
+            },
+            UdpReceiver {
+                inner: UdpReceiverInner::Detour(receiver),
+                awg: None,
+            },
         )))
+    }
+
+    pub fn with_awg(mut self, awg: Option<Arc<super::awg::AwgObfuscator>>) -> Self {
+        if let Some((sender, receiver)) = &mut self.0 {
+            sender.awg = awg.clone();
+            receiver.awg = awg;
+        }
+        self
     }
 }
 impl UdpTransportFactory for Factory {
@@ -474,28 +505,22 @@ impl UdpTransportFactory for Factory {
     }
 }
 
-impl UdpSend for UdpSender {
-    type SendManyBuf = <Udp as UdpSend>::SendManyBuf;
-    async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.send_to(packet, target).await,
-            Self::Detour(sender) => sender.send_to(packet, target),
+impl UdpSender {
+    async fn send_auxiliary(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
+        match &self.inner {
+            UdpSenderInner::Direct(socket) => socket.send_auxiliary(&packet, target).await,
+            UdpSenderInner::Detour(sender) => sender.send_to(packet, target),
         }
     }
-    fn max_number_of_packets_to_send(&self) -> usize {
-        match self {
-            Self::Direct(socket) => socket.max_number_of_packets_to_send(),
-            Self::Detour(_) => 1,
-        }
-    }
-    async fn send_many_to(
+
+    async fn send_batch_inner(
         &self,
-        buffer: &mut Self::SendManyBuf,
+        buffer: &mut <Udp as UdpSend>::SendManyBuf,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.send_many_to(buffer, packets).await,
-            Self::Detour(sender) => {
+        match &self.inner {
+            UdpSenderInner::Direct(socket) => socket.send_many_to(buffer, packets).await,
+            UdpSenderInner::Detour(sender) => {
                 for (packet, target) in packets.drain(..) {
                     sender.send_to(packet, target)?;
                 }
@@ -503,10 +528,65 @@ impl UdpSend for UdpSender {
             }
         }
     }
+}
+
+impl UdpSend for UdpSender {
+    type SendManyBuf = <Udp as UdpSend>::SendManyBuf;
+    async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
+        let packet = if let Some(awg) = &self.awg {
+            let (junk, wire_packet) = awg.obfuscate_outgoing(packet);
+            for junk_packet in junk {
+                self.send_auxiliary(junk_packet, target).await?;
+            }
+            wire_packet
+        } else {
+            packet
+        };
+        match &self.inner {
+            UdpSenderInner::Direct(socket) => socket.send_to(packet, target).await,
+            UdpSenderInner::Detour(sender) => sender.send_to(packet, target),
+        }
+    }
+    fn max_number_of_packets_to_send(&self) -> usize {
+        match &self.inner {
+            UdpSenderInner::Direct(socket) => socket.max_number_of_packets_to_send(),
+            UdpSenderInner::Detour(_) => 1,
+        }
+    }
+    async fn send_many_to(
+        &self,
+        buffer: &mut Self::SendManyBuf,
+        packets: &mut Vec<(Packet, SocketAddr)>,
+    ) -> io::Result<()> {
+        let Some(awg) = &self.awg else {
+            return self.send_batch_inner(buffer, packets).await;
+        };
+        if packets.iter().all(|(p, _)| awg.is_passthrough_data(p)) {
+            return self.send_batch_inner(buffer, packets).await;
+        }
+        let mut pending = std::mem::take(packets);
+        let mut batch = Vec::with_capacity(pending.len());
+        for (packet, target) in pending.drain(..) {
+            let (junk, wire_packet) = awg.obfuscate_outgoing(packet);
+            if !junk.is_empty() {
+                if !batch.is_empty() {
+                    self.send_batch_inner(buffer, &mut batch).await?;
+                }
+                for junk_packet in junk {
+                    self.send_auxiliary(junk_packet, target).await?;
+                }
+            }
+            batch.push((wire_packet, target));
+        }
+        if !batch.is_empty() {
+            self.send_batch_inner(buffer, &mut batch).await?;
+        }
+        Ok(())
+    }
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match self {
-            Self::Direct(socket) => socket.local_addr(),
-            Self::Detour(_) => Ok(None),
+        match &self.inner {
+            UdpSenderInner::Direct(socket) => socket.local_addr(),
+            UdpSenderInner::Detour(_) => Ok(None),
         }
     }
 }
@@ -514,9 +594,17 @@ impl UdpSend for UdpSender {
 impl UdpRecv for UdpReceiver {
     type RecvManyBuf = <Udp as UdpRecv>::RecvManyBuf;
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        match self {
-            Self::Direct(socket) => socket.recv_from(pool).await,
-            Self::Detour(receiver) => receiver.recv_from(pool).await,
+        loop {
+            let (mut packet, source) = match &mut self.inner {
+                UdpReceiverInner::Direct(socket) => socket.recv_from(pool).await?,
+                UdpReceiverInner::Detour(receiver) => receiver.recv_from(pool).await?,
+            };
+            if let Some(awg) = &self.awg
+                && !awg.deobfuscate_in_place(&mut packet)
+            {
+                continue;
+            }
+            return Ok((packet, source));
         }
     }
     async fn recv_many_from(
@@ -525,9 +613,55 @@ impl UdpRecv for UdpReceiver {
         pool: &mut PacketBufPool,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.recv_many_from(buffer, pool, packets).await,
-            Self::Detour(receiver) => receiver.recv_many_from(pool, packets).await,
+        let Some(awg) = self.awg.clone() else {
+            return match &mut self.inner {
+                UdpReceiverInner::Direct(socket) => {
+                    socket.recv_many_from(buffer, pool, packets).await
+                }
+                UdpReceiverInner::Detour(receiver) => receiver.recv_many_from(pool, packets).await,
+            };
+        };
+        let before = packets.len();
+        loop {
+            match &mut self.inner {
+                UdpReceiverInner::Direct(socket) => {
+                    socket.recv_many_from(buffer, pool, packets).await?
+                }
+                UdpReceiverInner::Detour(receiver) => {
+                    receiver.recv_many_from(pool, packets).await?
+                }
+            }
+            let mut index = 0usize;
+            packets.retain_mut(|(packet, _)| {
+                let keep = index < before || awg.deobfuscate_in_place(packet);
+                index += 1;
+                keep
+            });
+            if packets.len() > before {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Udp {
+    /// Sends an auxiliary obfuscation datagram (`I1`..`I5` or `Jc` junk) without touching
+    /// `TxGate` in-flight completion accounting.
+    async fn send_auxiliary(&self, packet: &Packet, target: SocketAddr) -> io::Result<()> {
+        let target = socket2::SockAddr::from(send_target(target, self.0.ipv6));
+        let raw_socket = socket2::SockRef::from(self.0.socket());
+        let result = self
+            .0
+            .send_writable(|| raw_socket.send_to(packet, &target))
+            .await;
+        #[cfg(unix)]
+        if matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ENOBUFS)) {
+            self.0.gate.refresh_congestion();
+        }
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if self.0.skip_send_error(&error) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }

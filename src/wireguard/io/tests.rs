@@ -4,7 +4,7 @@ use std::time::Duration;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
     let (sender, receiver) = factory.0.unwrap();
-    let UdpSender::Direct(udp) = &sender else {
+    let UdpSenderInner::Direct(udp) = &sender.inner else {
         panic!("expected a direct socket");
     };
     (udp.clone(), sender, receiver)

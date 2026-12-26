@@ -309,6 +309,12 @@ pub enum ClientProxyConfig {
         #[serde(default, skip_serializing_if = "is_false")]
         vision: bool,
 
+        #[serde(
+            default,
+            skip_serializing_if = "super::tls::TlsClientFingerprint::is_none"
+        )]
+        client_fingerprint: super::tls::TlsClientFingerprint,
+
         protocol: Box<ClientProxyConfig>,
     },
     ShadowTls {
@@ -319,6 +325,12 @@ pub enum ClientProxyConfig {
         /// Optional SNI hostname override
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sni_hostname: Option<String>,
+
+        #[serde(
+            default,
+            skip_serializing_if = "super::tls::TlsClientFingerprint::is_none"
+        )]
+        client_fingerprint: super::tls::TlsClientFingerprint,
 
         /// Inner protocol (typically VLESS, Trojan, etc.)
         protocol: Box<ClientProxyConfig>,
@@ -436,6 +448,11 @@ pub struct TlsClientRecord<P> {
         skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsClientFingerprint::is_none"
+    )]
+    pub client_fingerprint: super::tls::TlsClientFingerprint,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub verify: bool,
     #[serde(
@@ -591,6 +608,9 @@ pub enum ResolvedClientProxyConfig {
         #[serde(skip_serializing_if = "is_false")]
         vision: bool,
 
+        #[serde(skip_serializing_if = "super::tls::TlsClientFingerprint::is_none")]
+        client_fingerprint: super::tls::TlsClientFingerprint,
+
         protocol: Box<ResolvedClientProxyConfig>,
     },
     ShadowTls {
@@ -598,6 +618,9 @@ pub enum ResolvedClientProxyConfig {
 
         #[serde(skip_serializing_if = "Option::is_none")]
         sni_hostname: Option<String>,
+
+        #[serde(skip_serializing_if = "super::tls::TlsClientFingerprint::is_none")]
+        client_fingerprint: super::tls::TlsClientFingerprint,
 
         protocol: Box<ResolvedClientProxyConfig>,
     },

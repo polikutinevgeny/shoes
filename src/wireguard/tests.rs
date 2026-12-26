@@ -1072,6 +1072,12 @@ async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy()
         |c| c.resource_limits.max_udp_sessions = Some(1),
         |c| c.bind_interface = Some("lo".into()),
         |c| {
+            c.amneziawg = Some(crate::config::wireguard::AmneziaWgConfig {
+                s1: 16,
+                ..Default::default()
+            })
+        },
+        |c| {
             c.peer_client_chain = Some(
                 crate::config::test_support::from_yaml(
                     "- address: '127.0.0.1:9'\n  protocol: {type: socks}",
@@ -2249,4 +2255,95 @@ async fn recovery_discards_cached_private_publications() {
         &prepared.endpoints[CLIENT].outer_resolver,
         &prepared.endpoints[SERVER].outer_resolver
     ));
+}
+
+#[tokio::test]
+async fn amneziawg_v2_loopback_tcp_and_udp_echo_and_mismatch_rejection() {
+    use serde_json::json;
+
+    let make_awg_pair =
+        |port: u16, server_awg: serde_json::Value, client_awg: Option<serde_json::Value>| {
+            let mut server = config::server(port);
+            server["rules"] = json!([{"masks": ["0.0.0.0/0", "::/0"], "action": "allow"}]);
+            server["protocol"]["amneziawg"] = server_awg;
+            let mut client = config::client(port);
+            client["client_group"] = json!("client");
+            if let Some(awg) = client_awg {
+                client["client_chains"][0]["protocol"]["amneziawg"] = awg;
+            }
+            let mut socks = config::socks(0);
+            socks["rules"][0]["client_chain"] = json!("client");
+            serde_yaml::to_string(&json!([server, client, socks])).unwrap()
+        };
+
+    // 1. Test both S4 == 0 (zero-copy transport fast path) and S4 == 16 (padded transport).
+    for s4 in [0u16, 16u16] {
+        let awg = json!({
+            "jc": 5,
+            "jmin": 50,
+            "jmax": 200,
+            "s1": 86,
+            "s2": 574,
+            "s3": 18,
+            "s4": s4,
+            "h1": "1148951668-1148951700",
+            "h2": "1900000000-1900000050",
+            "h3": 2100000001u32,
+            "h4": "3200000000-3200000010",
+            "i1": "<b 0xc70000000108><r 24><t><c><rc 4><rd 4>",
+            "i2": "<b 0xfeedface><r 8>",
+        });
+        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let yaml = make_awg_pair(port, awg.clone(), Some(awg));
+        let mut configs = validate(&yaml).unwrap();
+        let prepared = Prepared::new(&mut configs).await.unwrap();
+        drop(reservation);
+        let mut running = start_prepared(&prepared).await;
+
+        let (tcp, udp, _echoes) = echo_servers(false).await;
+        let connector = prepared.endpoints[CLIENT].connector.clone();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            check_echo(connector.as_ref(), tcp, udp),
+        )
+        .await
+        .expect("AmneziaWG echo timed out");
+        running.stop().await;
+    }
+
+    // 2. A standard WireGuard client (no AmneziaWG) must not complete handshake with an AWG server.
+    let server_awg = json!({
+        "jc": 3,
+        "jmin": 40,
+        "jmax": 80,
+        "s1": 86,
+        "s2": 574,
+        "h1": 1148951668u32,
+        "h2": 1900000001u32,
+        "h3": 2100000001u32,
+        "h4": 3200000001u32,
+    });
+    let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    let yaml = make_awg_pair(port, server_awg, None);
+    let mut configs = validate(&yaml).unwrap();
+    let prepared = Prepared::new(&mut configs).await.unwrap();
+    drop(reservation);
+    let mut running = start_prepared(&prepared).await;
+
+    let (tcp, _udp, _echoes) = echo_servers(false).await;
+    let connector = prepared.endpoints[CLIENT].connector.clone();
+    let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let target = ResolvedLocation::from(NetLocation::from_ip_addr(tcp.ip(), tcp.port()));
+    let mismatch = tokio::time::timeout(
+        Duration::from_millis(800),
+        connector.connect(&resolver, &target),
+    )
+    .await;
+    assert!(
+        mismatch.is_err() || matches!(mismatch, Ok(Err(_))),
+        "standard WG client unexpectedly connected to AmneziaWG server"
+    );
+    running.stop().await;
 }

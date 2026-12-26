@@ -689,7 +689,7 @@ fn carrier_mtu_checks_single_hop_choice_members() {
                 single,
             ])),
         };
-        let result = validate_carrier_chain_mtu(&choice, 1280);
+        let result = validate_carrier_chain_mtu(&choice, 1280, 0);
         if mtu < 1360 {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -703,7 +703,7 @@ fn carrier_mtu_checks_single_hop_choice_members() {
         let choice = ClientChain {
             hops: OneOrSome::One(super::super::composition::pool_choice(vec![multiple])),
         };
-        validate_carrier_chain_mtu(&choice, 1280).unwrap();
+        validate_carrier_chain_mtu(&choice, 1280, 0).unwrap();
     }
 }
 

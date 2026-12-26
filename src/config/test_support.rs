@@ -140,6 +140,7 @@ impl Inline for ResolvedServerProxyConfig {
                     resource_limits: config.resource_limits,
                     bind_interface: config.bind_interface,
                     peer_client_chain: config.peer_client_chain.map(ResolvedClientChain::inline),
+                    amneziawg: config.amneziawg,
                 }))
             }
             ServerProxyConfig::Xhttp(config) => {

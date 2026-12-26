@@ -296,6 +296,7 @@ fn vision_and_reality() {
                 server_name: "example.org".try_into().unwrap(),
                 cipher_suites: vec![],
                 mldsa65_verify: None,
+                client_fingerprint: Default::default(),
             },
             Box::new([0xab; 16]),
             false,

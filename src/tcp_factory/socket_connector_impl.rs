@@ -22,7 +22,7 @@ use crate::config::{ClientQuicConfig, ResolvedClientConfig, Transport, quic_clie
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
-use crate::rustls_config_util::try_create_client_config;
+use crate::rustls_config_util::try_create_client_config_with_fingerprint;
 use crate::socket_util::{new_tcp_socket, new_udp_socket, set_tcp_keepalive};
 use crate::tcp::carrier_dialer::QuicCarrier;
 use crate::tcp::socket_connector::SocketConnector;
@@ -287,6 +287,7 @@ impl SocketConnectorImpl {
 
                 let ClientQuicConfig {
                     key_exchange_groups,
+                    client_fingerprint,
                     verify,
                     server_fingerprints,
                     alpn_protocols,
@@ -338,7 +339,7 @@ impl SocketConnectorImpl {
                 } else {
                     alpn_protocols.into_vec()
                 };
-                let rustls_client_config = try_create_client_config(
+                let rustls_client_config = try_create_client_config_with_fingerprint(
                     verify,
                     server_fingerprints.into_vec(),
                     alpn_protocols,
@@ -346,6 +347,8 @@ impl SocketConnectorImpl {
                     key_and_cert_bytes,
                     false, // tls13_only - QUIC enforces TLS 1.3 anyway
                     &key_exchange_groups,
+                    client_fingerprint,
+                    true,
                 )?;
 
                 let quic_client_config = quinn::crypto::rustls::QuicClientConfig::with_initial(
@@ -686,6 +689,7 @@ impl crate::async_stream::AsyncMessageStream for UnconnectedUdpSocket {}
 mod tests {
     use super::*;
     use crate::option_util::NoneOrOne;
+    use crate::rustls_config_util::try_create_client_config;
     use shoes_test_support::HANG_LIMIT;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;

@@ -28,6 +28,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -252,6 +267,27 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "brotli"
+version = "8.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -884,7 +920,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.3"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
 dependencies = [
  "aead",
  "base64 0.22.1",
@@ -924,7 +960,7 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
 dependencies = [
  "aws-lc-rs",
  "x25519-dalek",
@@ -933,7 +969,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/polikutinevgeny/gotatun?rev=65ee33b084c9b9e49fca251c060ceb30416db08f#65ee33b084c9b9e49fca251c060ceb30416db08f"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -2504,15 +2540,17 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "rustls"
 version = "0.23.49"
-source = "git+https://github.com/cfal/rustls?rev=6703a28b844bfe36708a2f65f92f58856d2ddea7#6703a28b844bfe36708a2f65f92f58856d2ddea7"
+source = "git+https://github.com/polikutinevgeny/rustls?rev=7135edcb21221311df7666a7d4fcb873e032ae88#7135edcb21221311df7666a7d4fcb873e032ae88"
 dependencies = [
  "aws-lc-rs",
+ "brotli",
+ "brotli-decompressor",
  "log",
  "once_cell",
  "rustls-pki-types",

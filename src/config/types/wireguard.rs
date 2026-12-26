@@ -13,6 +13,410 @@ use serde::{Deserialize, Serialize};
 use super::{ClientChain, tun::TunResourceLimits};
 use crate::option_util::NoneOrSome;
 
+/// Maximum AmneziaWG junk packet count (`Jc`).
+pub const AMNEZIAWG_MAX_JC: u16 = 128;
+/// Maximum AmneziaWG junk or CPS packet payload size in bytes (`Jmax`, `I1..I5`).
+pub const AMNEZIAWG_MAX_JUNK_LEN: u16 = 1280;
+/// Maximum AmneziaWG handshake initiation prefix padding (`S1`, `1132 + 148 = 1280`).
+pub const AMNEZIAWG_MAX_S1: u16 = 1132;
+/// Maximum AmneziaWG handshake response prefix padding (`S2`, `1188 + 92 = 1280`).
+pub const AMNEZIAWG_MAX_S2: u16 = 1188;
+/// Maximum AmneziaWG cookie reply prefix padding (`S3`, `1216 + 64 = 1280`).
+pub const AMNEZIAWG_MAX_S3: u16 = 1216;
+/// Maximum AmneziaWG transport data prefix padding (`S4`).
+pub const AMNEZIAWG_MAX_S4: u16 = 32;
+
+/// Inclusive 32-bit little-endian wire message-type header range (`H1`..`H4`).
+///
+/// Deserializes from a single integer (`1148951668`) or a `"min-max"` string
+/// (`"1148951668-1148951700"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmneziaHeaderRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl AmneziaHeaderRange {
+    pub const fn single(value: u32) -> Self {
+        Self {
+            min: value,
+            max: value,
+        }
+    }
+
+    pub const fn new(min: u32, max: u32) -> Option<Self> {
+        if min <= max {
+            Some(Self { min, max })
+        } else {
+            None
+        }
+    }
+
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.min <= other.max && other.min <= self.max
+    }
+}
+
+impl Serialize for AmneziaHeaderRange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.min == self.max {
+            serializer.serialize_u32(self.min)
+        } else {
+            serializer.serialize_str(&format!("{}-{}", self.min, self.max))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AmneziaHeaderRange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = AmneziaHeaderRange;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a u32 header value or a \"min-max\" range string")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let value = u32::try_from(v)
+                    .map_err(|_| E::custom("AmneziaWG header value exceeds u32::MAX"))?;
+                Ok(AmneziaHeaderRange::single(value))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let value = u32::try_from(v)
+                    .map_err(|_| E::custom("AmneziaWG header value must be within 0..=u32::MAX"))?;
+                Ok(AmneziaHeaderRange::single(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                let s = s.trim();
+                if let Some((left, right)) = s.split_once('-') {
+                    let min: u32 = left
+                        .trim()
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG header range start"))?;
+                    let max: u32 = right
+                        .trim()
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG header range end"))?;
+                    AmneziaHeaderRange::new(min, max).ok_or_else(|| {
+                        E::custom("AmneziaWG header range start must not exceed end")
+                    })
+                } else {
+                    let value: u32 = s
+                        .parse()
+                        .map_err(|_| E::custom("invalid AmneziaWG header value"))?;
+                    Ok(AmneziaHeaderRange::single(value))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Parsed AmneziaWG 2.0 Custom Protocol Signature (`I1`..`I5`) tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CpsToken {
+    /// `<b 0xHEX>`: literal hex-encoded bytes.
+    Bytes(Vec<u8>),
+    /// `<r N>`: `N` random bytes.
+    RandomBytes(usize),
+    /// `<rc N>`: `N` random ASCII alphanumeric characters (`0-9`, `A-Z`, `a-z`).
+    RandomAlphaNum(usize),
+    /// `<rd N>`: `N` random ASCII digits (`0-9`).
+    RandomDigits(usize),
+    /// `<t>`: 4-byte big-endian Unix timestamp (seconds).
+    Timestamp,
+    /// `<c>`: 4-byte big-endian monotonic packet counter.
+    Counter,
+}
+
+impl CpsToken {
+    pub(crate) fn output_len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::RandomBytes(n) | Self::RandomAlphaNum(n) | Self::RandomDigits(n) => *n,
+            Self::Timestamp | Self::Counter => 4,
+        }
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> io::Result<Vec<u8>> {
+    let hex = hex
+        .strip_prefix("0x")
+        .or_else(|| hex.strip_prefix("0X"))
+        .ok_or_else(|| invalid("AmneziaWG CPS <b> tag requires a 0x-prefixed hex string"))?;
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return Err(invalid(
+            "AmneziaWG CPS <b> tag requires a nonempty even-length hex string",
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for &[hi_b, lo_b] in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> io::Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(invalid("AmneziaWG CPS <b> tag contains non-hex characters")),
+    }
+}
+
+/// Parse and validate an AmneziaWG 2.0 CPS template (`I1`..`I5`).
+pub(crate) fn parse_cps_template(input: &str) -> io::Result<Vec<CpsToken>> {
+    let mut rest = input.trim();
+    if rest.is_empty() {
+        return Err(invalid("AmneziaWG CPS template must not be empty"));
+    }
+    let mut tokens = Vec::new();
+    let mut total_len: usize = 0;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('<') else {
+            return Err(invalid("AmneziaWG CPS template must consist of <...> tags"));
+        };
+        let Some(close_idx) = after_open.find('>') else {
+            return Err(invalid("AmneziaWG CPS tag is missing closing '>'"));
+        };
+        let body = after_open[..close_idx].trim();
+        rest = after_open[close_idx + 1..].trim_start();
+        let mut parts = body.split_whitespace();
+        let Some(kind) = parts.next() else {
+            return Err(invalid("AmneziaWG CPS tag must not be empty"));
+        };
+        let arg = parts.next();
+        if parts.next().is_some() {
+            return Err(invalid("AmneziaWG CPS tag has unexpected extra arguments"));
+        }
+        let token = match (kind, arg) {
+            ("b", Some(hex)) => CpsToken::Bytes(decode_hex_bytes(hex)?),
+            ("r", Some(n)) => CpsToken::RandomBytes(parse_cps_len(n)?),
+            ("rc", Some(n)) => CpsToken::RandomAlphaNum(parse_cps_len(n)?),
+            ("rd", Some(n)) => CpsToken::RandomDigits(parse_cps_len(n)?),
+            ("t", None) => CpsToken::Timestamp,
+            ("c", None) => CpsToken::Counter,
+            _ => {
+                return Err(invalid(format!(
+                    "unsupported or malformed AmneziaWG CPS tag <{body}>"
+                )));
+            }
+        };
+        total_len = total_len.saturating_add(token.output_len());
+        if total_len > usize::from(AMNEZIAWG_MAX_JUNK_LEN) {
+            return Err(invalid(format!(
+                "AmneziaWG CPS template exceeds maximum {AMNEZIAWG_MAX_JUNK_LEN}-byte datagram size"
+            )));
+        }
+        tokens.push(token);
+    }
+    if total_len == 0 {
+        return Err(invalid(
+            "AmneziaWG CPS template must produce at least 1 byte",
+        ));
+    }
+    Ok(tokens)
+}
+
+fn parse_cps_len(value: &str) -> io::Result<usize> {
+    let n: usize = value
+        .parse()
+        .map_err(|_| invalid("AmneziaWG CPS length must be a positive integer"))?;
+    if n == 0 || n > usize::from(AMNEZIAWG_MAX_JUNK_LEN) {
+        return Err(invalid(format!(
+            "AmneziaWG CPS length must be between 1 and {AMNEZIAWG_MAX_JUNK_LEN}"
+        )));
+    }
+    Ok(n)
+}
+
+fn default_h1() -> AmneziaHeaderRange {
+    AmneziaHeaderRange::single(1)
+}
+fn default_h2() -> AmneziaHeaderRange {
+    AmneziaHeaderRange::single(2)
+}
+fn default_h3() -> AmneziaHeaderRange {
+    AmneziaHeaderRange::single(3)
+}
+fn default_h4() -> AmneziaHeaderRange {
+    AmneziaHeaderRange::single(4)
+}
+
+/// AmneziaWG 1.5 / 2.0 packet obfuscation parameters for WireGuard clients and servers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmneziaWgConfig {
+    /// Number of random junk datagrams sent before each handshake initiation (`0..=128`).
+    #[serde(default)]
+    pub jc: u16,
+    /// Minimum size in bytes of each junk datagram (`1..=jmax` when `jc > 0`).
+    #[serde(default)]
+    pub jmin: u16,
+    /// Maximum size in bytes of each junk datagram (`<= 1280`).
+    #[serde(default)]
+    pub jmax: u16,
+    /// Random prefix padding prepended to handshake initiation packets (`0..=1132`).
+    #[serde(default)]
+    pub s1: u16,
+    /// Random prefix padding prepended to handshake response packets (`0..=1188`).
+    #[serde(default)]
+    pub s2: u16,
+    /// Random prefix padding prepended to cookie reply packets (`0..=1216`).
+    #[serde(default)]
+    pub s3: u16,
+    /// Random prefix padding prepended to transport data packets (`0..=32`).
+    #[serde(default)]
+    pub s4: u16,
+    /// Handshake initiation 32-bit wire header value or `"min-max"` range (default `1`).
+    #[serde(default = "default_h1")]
+    pub h1: AmneziaHeaderRange,
+    /// Handshake response 32-bit wire header value or `"min-max"` range (default `2`).
+    #[serde(default = "default_h2")]
+    pub h2: AmneziaHeaderRange,
+    /// Cookie reply 32-bit wire header value or `"min-max"` range (default `3`).
+    #[serde(default = "default_h3")]
+    pub h3: AmneziaHeaderRange,
+    /// Transport data 32-bit wire header value or `"min-max"` range (default `4`).
+    #[serde(default = "default_h4")]
+    pub h4: AmneziaHeaderRange,
+    /// Optional CPS signature packet 1 sent before handshake initiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i1: Option<String>,
+    /// Optional CPS signature packet 2 sent before handshake initiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2: Option<String>,
+    /// Optional CPS signature packet 3 sent before handshake initiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i3: Option<String>,
+    /// Optional CPS signature packet 4 sent before handshake initiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i4: Option<String>,
+    /// Optional CPS signature packet 5 sent before handshake initiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i5: Option<String>,
+}
+
+impl Default for AmneziaWgConfig {
+    fn default() -> Self {
+        Self {
+            jc: 0,
+            jmin: 0,
+            jmax: 0,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            h1: default_h1(),
+            h2: default_h2(),
+            h3: default_h3(),
+            h4: default_h4(),
+            i1: None,
+            i2: None,
+            i3: None,
+            i4: None,
+            i5: None,
+        }
+    }
+}
+
+impl AmneziaWgConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.jc > AMNEZIAWG_MAX_JC {
+            return Err(invalid(format!(
+                "AmneziaWG jc must be <= {AMNEZIAWG_MAX_JC}"
+            )));
+        }
+        if self.jmax > AMNEZIAWG_MAX_JUNK_LEN {
+            return Err(invalid(format!(
+                "AmneziaWG jmax must be <= {AMNEZIAWG_MAX_JUNK_LEN}"
+            )));
+        }
+        if self.jmin > self.jmax {
+            return Err(invalid("AmneziaWG jmin must not exceed jmax"));
+        }
+        if self.jc > 0 && self.jmin == 0 {
+            return Err(invalid("AmneziaWG jmin must be > 0 when jc > 0"));
+        }
+        if self.s1 > AMNEZIAWG_MAX_S1 {
+            return Err(invalid(format!(
+                "AmneziaWG s1 must be <= {AMNEZIAWG_MAX_S1}"
+            )));
+        }
+        if self.s2 > AMNEZIAWG_MAX_S2 {
+            return Err(invalid(format!(
+                "AmneziaWG s2 must be <= {AMNEZIAWG_MAX_S2}"
+            )));
+        }
+        if self.s3 > AMNEZIAWG_MAX_S3 {
+            return Err(invalid(format!(
+                "AmneziaWG s3 must be <= {AMNEZIAWG_MAX_S3}"
+            )));
+        }
+        if self.s4 > AMNEZIAWG_MAX_S4 {
+            return Err(invalid(format!(
+                "AmneziaWG s4 must be <= {AMNEZIAWG_MAX_S4}"
+            )));
+        }
+        if u32::from(self.s1) + 56 == u32::from(self.s2) {
+            return Err(invalid("AmneziaWG s1 + 56 must not equal s2"));
+        }
+        let ranges = [self.h1, self.h2, self.h3, self.h4];
+        for range in ranges {
+            if range.min > range.max {
+                return Err(invalid("AmneziaWG header range min must not exceed max"));
+            }
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                if ranges[i].overlaps(ranges[j]) {
+                    return Err(invalid(
+                        "AmneziaWG h1, h2, h3, and h4 ranges must be pairwise disjoint",
+                    ));
+                }
+            }
+        }
+        for template in [&self.i1, &self.i2, &self.i3, &self.i4, &self.i5]
+            .into_iter()
+            .flatten()
+        {
+            parse_cps_template(template)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn to_wg_headers(&self) -> gotatun::packet::WgHeaders {
+        use gotatun::packet::{WgHeaderRange, WgHeaders};
+        WgHeaders {
+            init: WgHeaderRange {
+                min: self.h1.min,
+                max: self.h1.max,
+            },
+            resp: WgHeaderRange {
+                min: self.h2.min,
+                max: self.h2.max,
+            },
+            cookie: WgHeaderRange {
+                min: self.h3.min,
+                max: self.h3.max,
+            },
+            data: WgHeaderRange {
+                min: self.h4.min,
+                max: self.h4.max,
+            },
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct WireguardKey(pub [u8; 32]);
 
@@ -85,6 +489,8 @@ pub struct WireguardDeviceConfig {
     pub inbound: Option<WireguardInbound>,
     #[serde(default)]
     pub resource_limits: TunResourceLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amneziawg: Option<AmneziaWgConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -108,6 +514,8 @@ pub struct WireguardClientRecord<C> {
     pub resource_limits: TunResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amneziawg: Option<AmneziaWgConfig>,
 }
 
 pub type WireguardClientConfig = WireguardClientRecord<ClientChain>;
@@ -131,6 +539,8 @@ pub struct WireguardServerRecord<C> {
     pub bind_interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amneziawg: Option<AmneziaWgConfig>,
 }
 
 pub type WireguardServerConfig = WireguardServerRecord<ClientChain>;
@@ -192,6 +602,7 @@ impl ResolvedWireguardClientConfig {
             mtu: self.mtu,
             inbound: None,
             resource_limits: self.resource_limits.clone(),
+            amneziawg: self.amneziawg.clone(),
         }
     }
 }
@@ -263,6 +674,7 @@ impl<C> WireguardServerRecord<C> {
             mtu: self.mtu,
             resource_limits: &self.resource_limits,
             empty_rules: rules_empty,
+            amneziawg: self.amneziawg.as_ref(),
         }
         .validate()
     }
@@ -291,6 +703,7 @@ impl ResolvedWireguardServerConfig {
                 dns: server.dns.clone(),
             }),
             resource_limits: self.resource_limits.clone(),
+            amneziawg: self.amneziawg.clone(),
         })
     }
 }
@@ -328,6 +741,7 @@ impl WireguardDeviceConfig {
                 .inbound
                 .as_ref()
                 .is_some_and(|inbound| inbound.rules.is_empty()),
+            amneziawg: self.amneziawg.as_ref(),
         }
         .validate()
     }
@@ -344,6 +758,7 @@ struct DeviceValidation<'a> {
     mtu: u16,
     resource_limits: &'a TunResourceLimits,
     empty_rules: bool,
+    amneziawg: Option<&'a AmneziaWgConfig>,
 }
 
 impl DeviceValidation<'_> {
@@ -353,6 +768,9 @@ impl DeviceValidation<'_> {
                 io::ErrorKind::Unsupported,
                 "WireGuard requires Unix",
             ));
+        }
+        if let Some(awg) = self.amneziawg {
+            awg.validate()?;
         }
         if self.peers.is_empty() || self.addresses.is_empty() {
             return Err(invalid("WireGuard requires local addresses and peers"));
@@ -504,6 +922,7 @@ impl<C> WireguardClientRecord<C> {
             mtu: self.mtu,
             resource_limits: &self.resource_limits,
             empty_rules: false,
+            amneziawg: self.amneziawg.as_ref(),
         }
         .validate()
     }
@@ -616,5 +1035,71 @@ mod tests {
                 .to_string();
             assert!(!error.contains("secret-value"));
         }
+    }
+
+    #[test]
+    fn amneziawg_config_yaml_roundtrip_and_validation() {
+        let yaml = r#"
+jc: 5
+jmin: 50
+jmax: 1000
+s1: 86
+s2: 574
+s3: 18
+s4: 0
+h1: "1148951668-1148951700"
+h2: 1900000001
+h3: "2100000000"
+h4: "3200000000-3200000010"
+i1: "<b 0xc70000000108><r 16><t><c><rc 4><rd 3>"
+i2: "<b 0xdeadbeef>"
+"#;
+        let cfg: AmneziaWgConfig = serde_yaml::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.h1,
+            AmneziaHeaderRange::new(1_148_951_668, 1_148_951_700).unwrap()
+        );
+        assert_eq!(cfg.h2, AmneziaHeaderRange::single(1_900_000_001));
+        assert_eq!(cfg.h3, AmneziaHeaderRange::single(2_100_000_000));
+        assert_eq!(
+            cfg.h4,
+            AmneziaHeaderRange::new(3_200_000_000, 3_200_000_010).unwrap()
+        );
+
+        let serialized = serde_yaml::to_string(&cfg).unwrap();
+        let reparsed: AmneziaWgConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(cfg, reparsed);
+
+        // Invalid cases must be rejected.
+        for bad_yaml in [
+            "jc: 129\njmin: 10\njmax: 20",
+            "jc: 3\njmin: 0\njmax: 50",
+            "jc: 3\njmin: 60\njmax: 50",
+            "jc: 1\njmin: 10\njmax: 1281",
+            "s1: 1133",
+            "s2: 1189",
+            "s3: 1217",
+            "s4: 33",
+            "s1: 10\ns2: 66",
+            "h1: \"100-200\"\nh2: \"200-300\"",
+            "h1: 50\nh4: \"40-60\"",
+            "i1: \"\"",
+            "i1: \"<b 0x123>\"",
+            "i1: \"<b deadbeef>\"",
+            "i1: \"<r 0>\"",
+            "i1: \"<r 1281>\"",
+            "i1: \"<unknown 4>\"",
+            "i1: \"plain text\"",
+        ] {
+            let parsed: AmneziaWgConfig = serde_yaml::from_str(bad_yaml).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "expected validation error for:\n{bad_yaml}"
+            );
+        }
+
+        // Inverted header range fails at deserialize time.
+        assert!(serde_yaml::from_str::<AmneziaWgConfig>("h1: \"200-100\"").is_err());
     }
 }

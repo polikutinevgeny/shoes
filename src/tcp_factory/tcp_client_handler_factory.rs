@@ -18,7 +18,7 @@ use crate::option_util::NoneOrSome;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::reality::RealityClientHandler;
 use crate::resolver::Resolver;
-use crate::rustls_config_util::try_create_client_config;
+use crate::rustls_config_util::try_create_client_config_with_fingerprint;
 use crate::shadow_tls::ShadowTlsClientHandler;
 use crate::shadowsocks::ShadowsocksTcpClientHandler;
 use crate::snell::snell_handler::SnellClientHandler;
@@ -76,6 +76,7 @@ struct RealityHandlerArgs {
     sni_hostname: Option<String>,
     cipher_suites: NoneOrSome<crate::reality::CipherSuite>,
     vision: bool,
+    client_fingerprint: crate::config::TlsClientFingerprint,
     protocol: Box<ResolvedClientProxyConfig>,
 }
 
@@ -174,6 +175,7 @@ pub(crate) fn create_with_hop_context(
             sni_hostname,
             cipher_suites,
             vision,
+            client_fingerprint,
             protocol,
         } => create_reality_handler(
             RealityHandlerArgs {
@@ -183,6 +185,7 @@ pub(crate) fn create_with_hop_context(
                 sni_hostname,
                 cipher_suites,
                 vision,
+                client_fingerprint,
                 protocol,
             },
             context,
@@ -190,8 +193,15 @@ pub(crate) fn create_with_hop_context(
         ResolvedClientProxyConfig::ShadowTls {
             password,
             sni_hostname,
+            client_fingerprint,
             protocol,
-        } => create_shadow_tls_handler(password, sni_hostname, *protocol, context),
+        } => create_shadow_tls_handler(
+            password,
+            sni_hostname,
+            client_fingerprint,
+            *protocol,
+            context,
+        ),
         ResolvedClientProxyConfig::Vmess {
             cipher,
             user_id,
@@ -332,6 +342,7 @@ fn create_tls_handler(
 ) -> std::io::Result<Box<dyn TcpClientHandler>> {
     let ResolvedTlsClientConfig {
         key_exchange_groups,
+        client_fingerprint,
         verify,
         server_fingerprints,
         sni_hostname,
@@ -364,7 +375,7 @@ fn create_tls_handler(
         (key_bytes, cert_bytes)
     });
 
-    let client_config = Arc::new(try_create_client_config(
+    let client_config = Arc::new(try_create_client_config_with_fingerprint(
         verify,
         server_fingerprints.into_vec(),
         alpn_protocols.into_vec(),
@@ -372,6 +383,8 @@ fn create_tls_handler(
         key_and_cert_bytes,
         false,
         &key_exchange_groups,
+        client_fingerprint,
+        false,
     )?);
 
     let server_name = tls_verification_name(sni_hostname, context.hop_location)?;
@@ -416,6 +429,7 @@ fn create_reality_handler(
         sni_hostname,
         cipher_suites,
         vision,
+        client_fingerprint,
         protocol,
     } = args;
     crate::config::validate_resolved_client_vision_protocol(vision, &protocol, "REALITY")?;
@@ -435,6 +449,7 @@ fn create_reality_handler(
         mldsa65_verify,
         server_name,
         cipher_suites: cipher_suites.into_vec(),
+        client_fingerprint,
     };
     if vision {
         let ResolvedClientProxyConfig::Vless {
@@ -461,6 +476,7 @@ fn create_reality_handler(
 fn create_shadow_tls_handler(
     password: String,
     sni_hostname: Option<String>,
+    client_fingerprint: crate::config::TlsClientFingerprint,
     protocol: ResolvedClientProxyConfig,
     context: HopContext<'_>,
 ) -> std::io::Result<Box<dyn TcpClientHandler>> {
@@ -473,7 +489,7 @@ fn create_shadow_tls_handler(
 
     // ShadowTLS v3 requires TLS 1.3: the ClientHello session_id carries an HMAC tag, and
     // rustls does not validate its echo for TLS 1.3 ServerHello.
-    let client_config = Arc::new(try_create_client_config(
+    let client_config = Arc::new(try_create_client_config_with_fingerprint(
         false,
         Vec::new(),
         Vec::new(),
@@ -481,6 +497,8 @@ fn create_shadow_tls_handler(
         None,
         true,
         &Default::default(),
+        client_fingerprint,
+        false,
     )?);
 
     let handler = create_with_hop_context(protocol, context.hop_location, None, context.resolver)?;

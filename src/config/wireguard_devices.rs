@@ -207,17 +207,22 @@ fn validate_carrier_mtu(device: &WireguardDeviceConfig) -> io::Result<()> {
     let Some(chain) = &device.peer_client_chain else {
         return Ok(());
     };
-    validate_carrier_chain_mtu(chain, device.mtu)
+    let s4 = device.amneziawg.as_ref().map_or(0, |awg| awg.s4);
+    validate_carrier_chain_mtu(chain, device.mtu, s4)
 }
 
-fn validate_carrier_chain_mtu(chain: &super::ResolvedClientChain, mtu: u16) -> io::Result<()> {
+fn validate_carrier_chain_mtu(
+    chain: &super::ResolvedClientChain,
+    mtu: u16,
+    s4: u16,
+) -> io::Result<()> {
     if chain.hops.iter().count() != 1 {
         return Ok(());
     }
     let check = |client: &ResolvedClientConfig| {
         if let ResolvedClientProxyConfig::Wireguard(carrier) = &client.protocol {
-            // IPv6 UDP plus WireGuard header, tag and worst-case padding.
-            let required = mtu.next_multiple_of(16) + 80;
+            // IPv6 UDP plus WireGuard header, tag, worst-case padding, and optional AWG S4 prefix.
+            let required = mtu.next_multiple_of(16) + 80 + s4;
             if carrier.mtu < required {
                 return Err(invalid(format!(
                     "WireGuard peer_client_chain requires carrier MTU >= {required}"
@@ -229,7 +234,7 @@ fn validate_carrier_chain_mtu(chain: &super::ResolvedClientChain, mtu: u16) -> i
     match chain.hops.iter().next().unwrap() {
         ResolvedClientHop::Choice(choice) => {
             for member in &choice.members {
-                validate_carrier_chain_mtu(member, mtu)?;
+                validate_carrier_chain_mtu(member, mtu, s4)?;
             }
             Ok(())
         }
