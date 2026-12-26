@@ -83,6 +83,8 @@ pub struct ClientRecord<P> {
     pub control: Option<crate::control::catalog::MemberOrigin>,
     #[serde(default, skip_serializing_if = "NoneOrOne::is_unspecified")]
     pub bind_interface: NoneOrOne<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_strategy: Option<crate::dns::IpStrategy>,
     #[serde(
         default = "unspecified_address",
         skip_serializing_if = "NetLocation::is_unspecified"
@@ -113,6 +115,8 @@ impl<'de> Deserialize<'de> for ClientConfig {
             name: Option<String>,
             #[serde(default)]
             bind_interface: NoneOrOne<String>,
+            #[serde(default)]
+            ip_strategy: Option<crate::dns::IpStrategy>,
             #[serde(default = "unspecified_address")]
             address: NetLocation,
             protocol: ClientProxyConfig,
@@ -135,6 +139,7 @@ impl<'de> Deserialize<'de> for ClientConfig {
             name: fields.name,
             control: None,
             bind_interface: fields.bind_interface,
+            ip_strategy: fields.ip_strategy,
             address: fields.address,
             protocol: fields.protocol,
             transport,
@@ -150,6 +155,7 @@ impl Default for ClientConfig {
             name: None,
             control: None,
             bind_interface: NoneOrOne::None,
+            ip_strategy: None,
             address: unspecified_address(),
             protocol: ClientProxyConfig::Direct {},
             transport: Transport::default(),
@@ -714,6 +720,7 @@ impl<P: PartialEq> PartialEq for ClientRecord<P> {
             control: _,
             address,
             bind_interface,
+            ip_strategy,
             transport,
             tcp_settings,
             quic_settings,
@@ -721,6 +728,7 @@ impl<P: PartialEq> PartialEq for ClientRecord<P> {
         } = self;
         address == &other.address
             && bind_interface == &other.bind_interface
+            && ip_strategy == &other.ip_strategy
             && transport == &other.transport
             && tcp_settings == &other.tcp_settings
             && quic_settings == &other.quic_settings
@@ -738,6 +746,7 @@ mod tests {
             name: None,
             control: None,
             bind_interface: NoneOrOne::One("eth0".to_string()),
+            ip_strategy: None,
             address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1080),
             protocol: ClientProxyConfig::Socks {
                 username: Some("client_user".to_string()),

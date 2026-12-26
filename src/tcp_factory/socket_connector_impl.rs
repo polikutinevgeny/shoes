@@ -19,9 +19,10 @@ use tokio::net::UdpSocket;
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::config::{ClientQuicConfig, ResolvedClientConfig, Transport, quic_client::Obfuscation};
+use crate::dns::IpStrategy;
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
-use crate::resolver::{Resolver, resolve_addresses, resolve_location};
+use crate::resolver::{Resolver, resolve_addresses};
 use crate::rustls_config_util::try_create_client_config_with_fingerprint;
 use crate::socket_util::{new_tcp_socket, new_udp_socket, set_tcp_keepalive};
 use crate::tcp::carrier_dialer::QuicCarrier;
@@ -218,16 +219,59 @@ fn wrap_quic_socket(
     })
 }
 
+fn filter_addresses_by_strategy(
+    mut addresses: Vec<SocketAddr>,
+    strategy: Option<IpStrategy>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    match strategy {
+        None | Some(IpStrategy::Ipv4AndIpv6) => Ok(addresses),
+        Some(IpStrategy::Ipv4Only) => {
+            addresses.retain(SocketAddr::is_ipv4);
+            if addresses.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no IPv4 addresses available for ipv4_only outbound",
+                ));
+            }
+            Ok(addresses)
+        }
+        Some(IpStrategy::Ipv6Only) => {
+            addresses.retain(SocketAddr::is_ipv6);
+            if addresses.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no IPv6 addresses available for ipv6_only outbound",
+                ));
+            }
+            Ok(addresses)
+        }
+        Some(IpStrategy::Ipv4ThenIpv6) => {
+            let (mut v4, v6): (Vec<_>, Vec<_>) =
+                addresses.into_iter().partition(SocketAddr::is_ipv4);
+            v4.extend(v6);
+            Ok(v4)
+        }
+        Some(IpStrategy::Ipv6ThenIpv4) => {
+            let (mut v6, v4): (Vec<_>, Vec<_>) =
+                addresses.into_iter().partition(SocketAddr::is_ipv6);
+            v6.extend(v4);
+            Ok(v6)
+        }
+    }
+}
+
 /// Implementation of SocketConnector for TCP and QUIC transports.
 ///
 /// Created from the socket-related fields of any ResolvedClientConfig:
 /// - `bind_interface`
+/// - `ip_strategy`
 /// - `transport`
 /// - `tcp_settings`
 /// - `quic_settings`
 #[derive(Debug)]
 pub struct SocketConnectorImpl {
     bind_interface: Option<String>,
+    ip_strategy: Option<IpStrategy>,
     transport: TransportConfig,
 }
 
@@ -436,6 +480,7 @@ impl SocketConnectorImpl {
 
         Ok(Self {
             bind_interface,
+            ip_strategy: config.ip_strategy,
             transport,
         })
     }
@@ -447,9 +492,33 @@ impl SocketConnectorImpl {
     pub fn new_tcp(bind_interface: Option<String>, no_delay: bool) -> Self {
         Self {
             bind_interface,
+            ip_strategy: None,
             transport: TransportConfig::Tcp { no_delay },
         }
     }
+
+    async fn resolve_with_strategy(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        let raw = match (address.resolved_addr(), self.ip_strategy) {
+            (Some(r), Some(IpStrategy::Ipv4Only))
+                if !r.is_ipv4() && address.location().address().hostname().is_some() =>
+            {
+                resolve_addresses(resolver, address.location()).await?
+            }
+            (Some(r), Some(IpStrategy::Ipv6Only))
+                if !r.is_ipv6() && address.location().address().hostname().is_some() =>
+            {
+                resolve_addresses(resolver, address.location()).await?
+            }
+            (Some(r), _) => vec![r],
+            (None, _) => resolve_addresses(resolver, address.location()).await?,
+        };
+        filter_addresses_by_strategy(raw, self.ip_strategy)
+    }
+
     async fn connect_quic_candidates<T>(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -469,10 +538,7 @@ impl SocketConnectorImpl {
                 "not a QUIC socket connector",
             ));
         };
-        let mut addresses = match address.resolved_addr() {
-            Some(address) => vec![address],
-            None => resolve_addresses(resolver, address.location()).await?,
-        };
+        let mut addresses = self.resolve_with_strategy(resolver, address).await?;
         if address.address().hostname().is_some() {
             addresses.sort_by_key(SocketAddr::is_ipv6);
         }
@@ -544,10 +610,7 @@ impl SocketConnector for SocketConnectorImpl {
     ) -> std::io::Result<Box<dyn AsyncStream>> {
         match &self.transport {
             TransportConfig::Tcp { no_delay } => {
-                let target_addrs = match address.resolved_addr() {
-                    Some(r) => vec![r],
-                    None => resolve_addresses(resolver, address.location()).await?,
-                };
+                let target_addrs = self.resolve_with_strategy(resolver, address).await?;
 
                 let stream = connect_tcp_candidates(target_addrs, |address| {
                     let socket = new_tcp_socket(self.bind_interface.clone(), address.is_ipv6())?;
@@ -583,14 +646,24 @@ impl SocketConnector for SocketConnectorImpl {
     async fn connect_udp_bidirectional(
         &self,
         resolver: &Arc<dyn Resolver>,
-        mut target: ResolvedLocation,
+        target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
         debug!(
             "[SocketConnector] connect_udp_bidirectional called, target: {}",
             target.location()
         );
 
-        let remote_addr = resolve_location(&mut target, resolver).await?;
+        let remote_addr = self
+            .resolve_with_strategy(resolver, &target)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no resolved UDP addresses available",
+                )
+            })?;
         let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
@@ -1275,6 +1348,80 @@ mod tests {
             connector.unwrap().transport,
             TransportConfig::Tcp { .. }
         ));
+    }
+
+    #[test]
+    fn filter_addresses_enforces_ip_strategy_variants() {
+        let v4: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v6, v4], Some(IpStrategy::Ipv4Only)).unwrap(),
+            vec![v4]
+        );
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v6], Some(IpStrategy::Ipv4Only))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v4, v6], Some(IpStrategy::Ipv6Only)).unwrap(),
+            vec![v6]
+        );
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v4], Some(IpStrategy::Ipv6Only))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v6, v4], Some(IpStrategy::Ipv4ThenIpv6)).unwrap(),
+            vec![v4, v6]
+        );
+        assert_eq!(
+            filter_addresses_by_strategy(vec![v4, v6], Some(IpStrategy::Ipv6ThenIpv4)).unwrap(),
+            vec![v6, v4]
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_client_config_resolves_only_ipv4_and_overrides_mismatched_v6() {
+        #[derive(Debug)]
+        struct DualStackResolver {
+            v4: SocketAddr,
+            v6: SocketAddr,
+        }
+        impl Resolver for DualStackResolver {
+            fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+                let addrs = vec![self.v6, self.v4];
+                Box::pin(async move { Ok(addrs) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = listener.local_addr().unwrap();
+        let v6_addr: SocketAddr = "[::1]:1".parse().unwrap();
+
+        let cfg: ResolvedClientConfig = crate::config::test_support::from_yaml(
+            "ip_strategy: ipv4_only\nprotocol: { type: direct }\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.ip_strategy, Some(IpStrategy::Ipv4Only));
+        let connector = SocketConnectorImpl::from_config(&cfg, None).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(DualStackResolver {
+            v4: v4_addr,
+            v6: v6_addr,
+        });
+
+        // Pre-resolved IPv6 + sniffed hostname must re-resolve to IPv4 under ipv4_only.
+        let target = ResolvedLocation::with_resolved(
+            NetLocation::from_str("cloudcode-pa.googleapis.com:443", None).unwrap(),
+            v6_addr,
+        );
+        let stream = connector.connect(&resolver, &target).await.unwrap();
+        drop(stream);
+        let (_peer, _) = listener.accept().await.unwrap();
     }
 }
 

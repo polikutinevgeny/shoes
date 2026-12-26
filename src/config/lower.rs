@@ -19,6 +19,7 @@ pub(super) fn client(
         name: source.name,
         control: source.control,
         bind_interface: source.bind_interface,
+        ip_strategy: source.ip_strategy,
         address: source.address,
         protocol,
         transport: source.transport,
